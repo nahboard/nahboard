@@ -18,6 +18,12 @@ import {
 	type NotifierDispatchSummary,
 	type UserNotifierRow,
 } from "../../lib/notifiers.ts";
+import {
+	markSlackPingResolved,
+	postPingReplyToSlack,
+	postPingToSlack,
+	type SlackDeliverySummary,
+} from "../../lib/slack.ts";
 import { buildSender, formatAttribution } from "../entries/routes.ts";
 
 export const pushRoutes = new Hono<AppBindings>();
@@ -211,10 +217,18 @@ async function loadPingForParticipant(
 			JOIN organizations o ON o.id = p.org_id
 			JOIN users tu ON tu.id = p.target_user_id
 			LEFT JOIN users su ON su.id = p.sender_user_id
-			WHERE p.id = ? AND (p.target_user_id = ? OR p.sender_user_id = ?)
+			WHERE p.id = ?
+				AND (
+					p.target_user_id = ?
+					OR p.sender_user_id = ?
+					OR EXISTS (
+						SELECT 1 FROM human_ping_messages m
+						WHERE m.ping_id = p.id AND m.author_user_id = ?
+					)
+				)
 			LIMIT 1`,
 		)
-		.bind(pingId, userId, userId)
+		.bind(pingId, userId, userId, userId)
 		.first<HumanPingRow>();
 }
 
@@ -613,7 +627,7 @@ pushRoutes.post("/api/orgs/:orgRef/pings", requireAuth, async (c) => {
 	].filter(Boolean);
 	const subtitle = subtitleParts.join(" · ");
 
-	const [push, notifiers] = await Promise.all([
+	const [push, notifiers, slack] = await Promise.all([
 		pushToUserDevices(db, c.env, targetUser.id, {
 			title,
 			subtitle,
@@ -633,6 +647,17 @@ pushRoutes.post("/api/orgs/:orgRef/pings", requireAuth, async (c) => {
 			location,
 			targetHandle: targetUser.handle,
 		}),
+		postPingToSlack(db, c.env, {
+			pingId,
+			orgId,
+			orgSlug,
+			targetHandle: targetUser.handle,
+			senderChatId: chatId,
+			subtitle,
+			location,
+			title,
+			body: bodyText,
+		}),
 	]);
 
 	const sender = buildSender(chatId, appName, deviceName, auth.handle);
@@ -647,6 +672,7 @@ pushRoutes.post("/api/orgs/:orgRef/pings", requireAuth, async (c) => {
 		pushDelivered: push.delivered,
 		notifiersAttempted: notifiers.attempted,
 		notifiersDelivered: notifiers.delivered,
+		slackDelivered: slack.delivered,
 	});
 
 	return c.json(
@@ -674,6 +700,7 @@ pushRoutes.post("/api/orgs/:orgRef/pings", requireAuth, async (c) => {
 			},
 			push,
 			notifiers,
+			slack,
 		},
 		201,
 	);
@@ -863,6 +890,30 @@ pushRoutes.post("/api/pings/:pingId/resolve", requireAuth, async (c) => {
 		.bind(resolvedAt, now, ping.id)
 		.run();
 
+	await markSlackPingResolved(db, c.env, {
+		orgId: ping.org_id,
+		pingId: ping.id,
+		resolvedByHandle: auth.handle,
+		ping: {
+			pingId: ping.id,
+			orgId: ping.org_id,
+			orgSlug: ping.org_slug,
+			targetHandle: ping.target_handle,
+			senderChatId: ping.sender_chat_id,
+			subtitle: [
+				ping.sender_handle && ping.sender_handle !== ping.target_handle
+					? `${ping.sender_handle}'s agent`
+					: null,
+				ping.sender_chat_id,
+			]
+				.filter(Boolean)
+				.join(" · "),
+			location: ping.location,
+			title: ping.title,
+			body: ping.body,
+		},
+	});
+
 	const counts = await countOpenUnread(db, auth.userId, auth.tokenOrgId);
 	logEvent("info", "human_ping.resolved", { orgId: ping.org_id, pingId: ping.id, by: auth.handle });
 	return c.json({ ok: true, id: ping.id, status: "resolved" as const, resolvedAt, ...counts });
@@ -981,8 +1032,12 @@ pushRoutes.post("/api/pings/:pingId/reply", requireAuth, async (c) => {
 
 	let push: PushDispatchSummary | null = null;
 	let notifiers: NotifierDispatchSummary | null = null;
+	let slack: SlackDeliverySummary | null = null;
+	const sender = buildSender(replyChatId, appName, deviceName, auth.handle);
+	const authorLabel = isAgentFollowUp ? formatAttribution(sender) : `@${auth.handle}`;
+
 	if (isAgentFollowUp) {
-		[push, notifiers] = await Promise.all([
+		[push, notifiers, slack] = await Promise.all([
 			pushToUserDevices(db, c.env, ping.target_user_id, {
 				title: ping.title,
 				subtitle: `${replyChatId} · follow-up`,
@@ -1002,17 +1057,30 @@ pushRoutes.post("/api/pings/:pingId/reply", requireAuth, async (c) => {
 				location: ping.location,
 				targetHandle: ping.target_handle,
 			}),
+			postPingReplyToSlack(db, c.env, {
+				orgId: ping.org_id,
+				pingId: ping.id,
+				authorLabel,
+				body: bodyText,
+			}),
 		]);
+	} else {
+		slack = await postPingReplyToSlack(db, c.env, {
+			orgId: ping.org_id,
+			pingId: ping.id,
+			authorLabel,
+			body: bodyText,
+		});
 	}
 
 	const counts = await countOpenUnread(db, auth.userId, auth.tokenOrgId);
-	const sender = buildSender(replyChatId, appName, deviceName, auth.handle);
 	logEvent("info", "human_ping.replied", {
 		orgId: ping.org_id,
 		pingId: ping.id,
 		messageId,
 		isAgentFollowUp,
 		notifiedChats,
+		slackDelivered: slack?.delivered ?? false,
 	});
 
 	return c.json(
@@ -1030,6 +1098,7 @@ pushRoutes.post("/api/pings/:pingId/reply", requireAuth, async (c) => {
 			notifiedChats,
 			...(push ? { push } : {}),
 			...(notifiers ? { notifiers } : {}),
+			...(slack?.attempted ? { slack } : {}),
 			...counts,
 		},
 		201,

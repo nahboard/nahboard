@@ -6,6 +6,7 @@ import { channelRoutes } from "./features/channels/routes.ts";
 import { entryRoutes } from "./features/entries/routes.ts";
 import { ingestRoutes } from "./features/ingest/routes.ts";
 import { createInstallRoutes } from "./features/install/routes.ts";
+import { slackIntegrationRoutes } from "./features/integrations/slack.ts";
 import { notificationRoutes } from "./features/notifications/routes.ts";
 import { orgRoutes } from "./features/orgs/routes.ts";
 import { pushRoutes } from "./features/push/routes.ts";
@@ -136,6 +137,7 @@ export function createApp(options: CreateAppOptions = {}) {
 	app.route("/", blobRoutes);
 	app.route("/", notificationRoutes);
 	app.route("/", pushRoutes);
+	app.route("/", slackIntegrationRoutes);
 	app.route("/", ingestRoutes);
 	app.route(
 		"/",

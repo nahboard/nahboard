@@ -671,6 +671,9 @@ Notifications, Human Pager & Pluggable Notifiers:
   nahboard notifier add --kind <webhook|slack|discord|ntfy> --url <url> [--label <l>] [--secret <s>] [--json]
   nahboard notifier remove <notifierId> [--json]
   nahboard notifier test [--title <t>] [--body <b>] [--json]
+  nahboard slack status [--org <slug>] [--json]
+  nahboard slack setup --bot-token <xoxb-...> --signing-secret <secret> [--users <U1,U2>] [--channel <C...>] [--map <h=U1,h2=U2>] [--ignore-prefix <//>] [--no-verify] [--org <slug>] [--json]
+  nahboard slack remove [--org <slug>] [--json]
   nahboard notifications [--all] [--device <d>] [--org <slug>] [--chat <id>] [--json]
   nahboard ack <notificationId | --all> [--device <d>] [--org <slug>] [--chat <id>] [--json]
   nahboard sessions [--json]
@@ -1261,6 +1264,115 @@ async function main() {
 		die("Usage: nahboard notifier <list|add|remove|test>");
 	}
 
+	if (cmd === "slack") {
+		const ctx = resolveContext(flags, { requireOrg: true });
+		const sub = positional[1] || "status";
+
+		if (sub === "status") {
+			const res = await apiRequest(
+				ctx.server,
+				ctx.token,
+				`/api/orgs/${encodeURIComponent(ctx.org)}/integrations/slack`,
+			);
+			if (asJson) {
+				printJson(res);
+				return;
+			}
+			const s = res.slack;
+			if (!s?.configured) {
+				console.log(
+					`Slack App not configured for org '${ctx.org}'. Run: nahboard slack setup --bot-token xoxb-... --signing-secret ... --map alice=U...,bob=U...`,
+				);
+				return;
+			}
+			console.log(`Slack App (${ctx.org}): ${s.enabled ? "enabled" : "disabled"}`);
+			console.log(`  token:   ${s.botTokenHint}`);
+			console.log(`  team:    ${s.teamId || "(unknown)"}`);
+			console.log(`  channel: ${s.channelId || "(will open group DM on first ping)"}`);
+			console.log(`  users:   ${(s.groupDmUserIds ?? []).join(", ") || "(from user map)"}`);
+			console.log(
+				`  map:     ${
+					Object.entries(s.userMap ?? {})
+						.map(([h, u]) => `@${h}=${u}`)
+						.join(", ") || "(none)"
+				}`,
+			);
+			console.log(`  ignore:  ${s.ignorePrefix ? `prefix '${s.ignorePrefix}'` : "(none)"}`);
+			return;
+		}
+
+		if (sub === "setup") {
+			const botToken =
+				typeof flags["bot-token"] === "string" ? flags["bot-token"].trim() : undefined;
+			const signingSecret =
+				typeof flags["signing-secret"] === "string" ? flags["signing-secret"].trim() : undefined;
+			const channelId = typeof flags.channel === "string" ? flags.channel.trim() : undefined;
+			const ignorePrefix =
+				typeof flags["ignore-prefix"] === "string" ? flags["ignore-prefix"] : undefined;
+
+			let groupDmUserIds;
+			if (typeof flags.users === "string") {
+				groupDmUserIds = flags.users
+					.split(",")
+					.map((s) => s.trim())
+					.filter(Boolean);
+			}
+
+			let userMap;
+			if (typeof flags.map === "string") {
+				userMap = {};
+				for (const pair of flags.map.split(",")) {
+					const [rawHandle, rawSlackId] = pair.split("=").map((s) => (s ?? "").trim());
+					if (rawHandle && rawSlackId) {
+						userMap[rawHandle.replace(/^@+/, "")] = rawSlackId;
+					}
+				}
+			}
+
+			const payload = {
+				...(botToken !== undefined ? { botToken } : {}),
+				...(signingSecret !== undefined ? { signingSecret } : {}),
+				...(channelId !== undefined ? { channelId } : {}),
+				...(groupDmUserIds !== undefined ? { groupDmUserIds } : {}),
+				...(userMap !== undefined ? { userMap } : {}),
+				...(ignorePrefix !== undefined ? { ignorePrefix } : {}),
+				...(flags["no-verify"] ? { verify: false } : {}),
+				...(flags.disable ? { enabled: false } : {}),
+			};
+
+			const res = await apiRequest(
+				ctx.server,
+				ctx.token,
+				`/api/orgs/${encodeURIComponent(ctx.org)}/integrations/slack`,
+				{ method: "PUT", body: JSON.stringify(payload) },
+			);
+			if (asJson) {
+				printJson(res);
+			} else {
+				const s = res.slack;
+				console.log(
+					`Configured Slack App for '${ctx.org}' (channel: ${s.channelId || "pending"}, mapped users: ${Object.keys(s.userMap ?? {}).length})`,
+				);
+			}
+			return;
+		}
+
+		if (sub === "remove" || sub === "delete") {
+			const res = await apiRequest(
+				ctx.server,
+				ctx.token,
+				`/api/orgs/${encodeURIComponent(ctx.org)}/integrations/slack`,
+				{ method: "DELETE" },
+			);
+			if (asJson) printJson(res);
+			else
+				console.log(res.deleted ? `Removed Slack App for '${ctx.org}'` : "No Slack App configured");
+			return;
+		}
+
+		die("Usage: nahboard slack <status|setup|remove>");
+	}
+
 	if (cmd === "chat-id") {
 		const topic = positional.slice(1).join(" ").trim();
 		const slug = slugifyTopic(topic) || "chat";
@@ -1455,10 +1567,17 @@ async function main() {
 		if (asJson) {
 			printJson(res);
 		} else {
-			const totalAttempted = (res.push?.attempted ?? 0) + (res.notifiers?.attempted ?? 0);
-			const totalDelivered = (res.push?.delivered ?? 0) + (res.notifiers?.delivered ?? 0);
+			const totalAttempted =
+				(res.push?.attempted ?? 0) +
+				(res.notifiers?.attempted ?? 0) +
+				(res.slack?.attempted ? 1 : 0);
+			const totalDelivered =
+				(res.push?.delivered ?? 0) +
+				(res.notifiers?.delivered ?? 0) +
+				(res.slack?.delivered ? 1 : 0);
+			const slackNote = res.slack?.delivered ? " (incl. Slack thread)" : "";
 			const deliveryNote = totalAttempted
-				? ` | alerts: ${totalDelivered}/${totalAttempted} delivered`
+				? ` | alerts: ${totalDelivered}/${totalAttempted} delivered${slackNote}`
 				: " | alerts: no push devices or notifiers registered";
 			console.log(
 				`Paged @${res.ping.target.handle} [${res.ping.id}] "${res.ping.title}"${deliveryNote}`,

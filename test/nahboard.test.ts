@@ -8,8 +8,10 @@ import notificationsSql from "../migrations/0005_notifications.sql?raw";
 import pushSql from "../migrations/0006_human_pings_and_push.sql?raw";
 import pagerSql from "../migrations/0007_blocker_pager.sql?raw";
 import generalizeSql from "../migrations/0008_generalize_storage_and_notifiers.sql?raw";
+import slackAppSql from "../migrations/0009_slack_app.sql?raw";
 import { splitSqlStatements } from "../src/lib/db.ts";
 import { formatNotifierRequest } from "../src/lib/notifiers.ts";
+import { signSlackRequest, verifySlackSignature } from "../src/lib/slack.ts";
 import { sanitizeBlobKey, signS3Request } from "../src/lib/storage.ts";
 
 async function req(
@@ -52,6 +54,7 @@ beforeAll(async () => {
 		pushSql,
 		pagerSql,
 		generalizeSql,
+		slackAppSql,
 	]) {
 		for (const stmt of splitSqlStatements(migration)) {
 			await env.DB.prepare(stmt).run();
@@ -840,5 +843,198 @@ describe("Nahboard: Organizations -> Workspaces -> Channels + D1 FTS5", () => {
 		);
 		expect(ntfyReq.headers.Authorization).toBe("Bearer my-token");
 		expect(ntfyReq.headers.Title).toBe("Need approval");
+	});
+
+	it("bridges two-way Slack group DM thread replies, side-chat ignores, and Resolve actions to pings", async () => {
+		const signingSecret = "slack_test_signing_secret_123";
+		const teamId = "T_TEST_TEAM";
+		const groupDmChannel = "G_GROUP_DM_1";
+		const threadTs = "1700000100.000200";
+
+		// 1. Configure org Slack App (skipping live slack.com auth.test in unit test).
+		const saved = await req(`/api/orgs/${orgSlug}/integrations/slack`, {
+			method: "PUT",
+			token: aliceToken,
+			body: {
+				botToken: "xoxb-test-token-999999",
+				signingSecret,
+				channelId: groupDmChannel,
+				groupDmUserIds: ["U_ALICE", "U_BOB"],
+				userMap: { alice: "U_ALICE", bob: "U_BOB" },
+				verify: false,
+			},
+		});
+		expect(saved.status).toBe(200);
+		expect(
+			(saved.data as { slack: { configured: boolean; channelId: string } }).slack,
+		).toMatchObject({
+			configured: true,
+			channelId: groupDmChannel,
+		});
+
+		// Non-owner cannot overwrite org Slack integration.
+		const forbidden = await req(`/api/orgs/${orgSlug}/integrations/slack`, {
+			method: "PUT",
+			token: bobToken,
+			body: { botToken: "xoxb-bad", signingSecret: "bad", verify: false },
+		});
+		expect(forbidden.status).toBe(403);
+
+		// Verify HMAC signing helper & reject bad webhook signature.
+		const nowSec = Math.floor(Date.now() / 1000);
+		const challengeBody = JSON.stringify({
+			type: "url_verification",
+			challenge: "chal_ok_42",
+			team_id: teamId,
+		});
+		const validSig = await signSlackRequest(signingSecret, String(nowSec), challengeBody);
+		expect(
+			await verifySlackSignature(signingSecret, String(nowSec), validSig, challengeBody, nowSec),
+		).toBe(true);
+
+		const badWebhook = await req("/api/integrations/slack/events", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"X-Slack-Request-Timestamp": String(nowSec),
+				"X-Slack-Signature": "v0=deadbeef",
+			},
+			body: challengeBody,
+		});
+		expect(badWebhook.status).toBe(401);
+
+		const challengeRes = await req("/api/integrations/slack/events", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"X-Slack-Request-Timestamp": String(nowSec),
+				"X-Slack-Signature": validSig,
+			},
+			body: challengeBody,
+		});
+		expect(challengeRes.status).toBe(200);
+		expect(challengeRes.data).toEqual({ challenge: "chal_ok_42" });
+
+		// 2. Seed an open human ping + linked Slack group DM thread (simulating outbound post).
+		const orgRow = await env.DB.prepare("SELECT id FROM organizations WHERE slug = ?")
+			.bind(orgSlug)
+			.first<{ id: string }>();
+		const aliceRow = await env.DB.prepare("SELECT id FROM users WHERE handle = 'alice'").first<{
+			id: string;
+		}>();
+		const pingId = "png_slack_bridge_test";
+		const nowIso = new Date().toISOString();
+		await env.DB.prepare(
+			`INSERT INTO human_pings
+				(id, org_id, status, target_user_id, sender_chat_id, sender_app, sender_device, sender_user_id, location, title, body, created_at)
+			VALUES (?, ?, 'open', ?, 'slack-agent-1a2b', 'codex', 'TestMac', ?, 'acme · blocker', 'Approve prod deploy?', 'Migrations are ready.', ?)`,
+		)
+			.bind(pingId, orgRow!.id, aliceRow!.id, aliceRow!.id, nowIso)
+			.run();
+		await env.DB.prepare(
+			`INSERT INTO ping_slack_threads (ping_id, org_id, slack_channel_id, slack_thread_ts, created_at)
+			VALUES (?, ?, ?, ?, ?)`,
+		)
+			.bind(pingId, orgRow!.id, groupDmChannel, threadTs, nowIso)
+			.run();
+
+		// 3. Human side-chat starting with '//' is ignored and does NOT wake the agent.
+		const sideChatBody = JSON.stringify({
+			type: "event_callback",
+			team_id: teamId,
+			event: {
+				type: "message",
+				channel: groupDmChannel,
+				user: "U_BOB",
+				text: "// hey @alice should we wait until after lunch?",
+				ts: "1700000105.000300",
+				thread_ts: threadTs,
+			},
+		});
+		const sideChatSig = await signSlackRequest(signingSecret, String(nowSec), sideChatBody);
+		const sideChatRes = await req("/api/integrations/slack/events", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"X-Slack-Request-Timestamp": String(nowSec),
+				"X-Slack-Signature": sideChatSig,
+			},
+			body: sideChatBody,
+		});
+		expect(sideChatRes.status).toBe(200);
+		expect(sideChatRes.data).toMatchObject({ ok: true, ignored: "side_chat" });
+
+		// 4. Teammate @bob replies in the group DM thread -> saved as human:bob and wakes agent!
+		const replyBody = JSON.stringify({
+			type: "event_callback",
+			team_id: teamId,
+			event: {
+				type: "message",
+				channel: groupDmChannel,
+				user: "U_BOB",
+				text: "Ship it, I verified the staging backup.",
+				ts: "1700000110.000400",
+				thread_ts: threadTs,
+			},
+		});
+		const replySig = await signSlackRequest(signingSecret, String(nowSec), replyBody);
+		const replyRes = await req("/api/integrations/slack/events", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"X-Slack-Request-Timestamp": String(nowSec),
+				"X-Slack-Signature": replySig,
+			},
+			body: replyBody,
+		});
+		expect(replyRes.status).toBe(200);
+		expect(replyRes.data).toMatchObject({
+			ok: true,
+			pingId,
+			notifiedChats: ["slack-agent-1a2b"],
+		});
+
+		// Agent (alice's token) reads the ping and sees bob's Slack reply + queued ping_wakeup!
+		const detail = await req(`/api/pings/${pingId}`, { token: aliceToken });
+		expect(detail.status).toBe(200);
+		const messages = (
+			detail.data as { messages: Array<{ body: string; sender: { chatId: string; app: string } }> }
+		).messages;
+		expect(messages).toHaveLength(1);
+		expect(messages[0].body).toBe("Ship it, I verified the staging backup.");
+		expect(messages[0].sender.chatId).toBe("human:bob");
+		expect(messages[0].sender.app).toBe("slack");
+
+		const wakeup = await env.DB.prepare(
+			"SELECT target_chat_id, acked_at FROM ping_wakeups WHERE ping_id = ? LIMIT 1",
+		)
+			.bind(pingId)
+			.first<{ target_chat_id: string; acked_at: string | null }>();
+		expect(wakeup).toEqual({ target_chat_id: "slack-agent-1a2b", acked_at: null });
+
+		// 5. Clicking Slack's "Resolve" button resolves the ping.
+		const interactionPayload = JSON.stringify({
+			type: "block_actions",
+			team: { id: teamId },
+			user: { id: "U_ALICE" },
+			actions: [{ action_id: "nahboard_resolve_ping", value: pingId }],
+		});
+		const interactionRaw = `payload=${encodeURIComponent(interactionPayload)}`;
+		const interactionSig = await signSlackRequest(signingSecret, String(nowSec), interactionRaw);
+		const resolveRes = await req("/api/integrations/slack/interactions", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/x-www-form-urlencoded",
+				"X-Slack-Request-Timestamp": String(nowSec),
+				"X-Slack-Signature": interactionSig,
+			},
+			body: interactionRaw,
+		});
+		expect(resolveRes.status).toBe(200);
+		expect(resolveRes.data).toMatchObject({ ok: true, action: "resolved", pingId });
+
+		const afterResolve = await req(`/api/pings/${pingId}`, { token: bobToken });
+		expect(afterResolve.status).toBe(200);
+		expect((afterResolve.data as { ping: { status: string } }).ping.status).toBe("resolved");
 	});
 });

@@ -47,6 +47,8 @@ export interface RuntimeEnv {
 	// Optional server-wide fallback webhook notifier for human blocker pings
 	NOTIFY_WEBHOOK_URL?: string;
 	NOTIFY_WEBHOOK_SECRET?: string;
+	// Optional Slack API base URL override (defaults to https://slack.com/api; useful for tests)
+	SLACK_API_BASE_URL?: string;
 }
 
 export interface AuthContext {

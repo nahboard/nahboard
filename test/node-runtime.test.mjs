@@ -45,7 +45,7 @@ describe("Nahboard standalone Node + SQLite server, local blobs, notifiers, and 
 	before(async () => {
 		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nahboard-node-test-"));
 
-		// Start local receiver for webhook/Slack/Discord/ntfy delivery verification.
+		// Start local receiver for webhook/Slack/Discord/ntfy + mock Slack Web API verification.
 		webhookServer = http.createServer(async (req, res) => {
 			const chunks = [];
 			for await (const c of req) chunks.push(c);
@@ -56,6 +56,25 @@ describe("Nahboard standalone Node + SQLite server, local blobs, notifiers, and 
 				body: rawBody,
 			});
 			res.writeHead(200, { "Content-Type": "application/json" });
+			if (req.url === "/slack/auth.test") {
+				res.end(JSON.stringify({ ok: true, team_id: "T_MOCK", user_id: "U_BOT" }));
+				return;
+			}
+			if (req.url === "/slack/conversations.open") {
+				res.end(JSON.stringify({ ok: true, channel: { id: "G_MOCK_MPDM" } }));
+				return;
+			}
+			if (req.url === "/slack/chat.postMessage") {
+				const parsed = JSON.parse(rawBody || "{}");
+				res.end(
+					JSON.stringify({
+						ok: true,
+						channel: parsed.channel || "G_MOCK_MPDM",
+						ts: parsed.thread_ts ? "1700000200.000002" : "1700000200.000001",
+					}),
+				);
+				return;
+			}
 			res.end(JSON.stringify({ ok: true }));
 		});
 		await new Promise((resolve) => webhookServer.listen(0, "127.0.0.1", resolve));
@@ -68,6 +87,7 @@ describe("Nahboard standalone Node + SQLite server, local blobs, notifiers, and 
 				SIGNUP_CODE: "",
 				STORAGE_DRIVER: "local",
 				STORAGE_LOCAL_DIR: path.join(tmpDir, "blobs"),
+				SLACK_API_BASE_URL: `${webhookUrl}/slack`,
 			},
 		});
 		await new Promise((resolve) => serverInstance.server.listen(0, "127.0.0.1", resolve));
@@ -267,5 +287,111 @@ describe("Nahboard standalone Node + SQLite server, local blobs, notifiers, and 
 		const whoamiData = JSON.parse(whoamiLegacy.stdout);
 		assert.equal(whoamiData.org.slug, "acme");
 		assert.equal(whoamiData.workspace.slug, "alpha");
+
+		// 7. End-to-end two-way Slack App group DM bridge via CLI + mock Slack Web API.
+		const slackSecret = "slack_node_signing_secret";
+		const slackSetup = await runCli(
+			[
+				"slack",
+				"setup",
+				"--bot-token",
+				"xoxb-mock-node-token",
+				"--signing-secret",
+				slackSecret,
+				"--users",
+				"U_ALICE,U_BOB",
+				"--map",
+				"alice=U_ALICE,bob=U_BOB",
+				"--json",
+			],
+			{ cwd: projectDir, env: cliEnv },
+		);
+		assert.equal(slackSetup.code, 0, slackSetup.stderr);
+		const slackCfg = JSON.parse(slackSetup.stdout).slack;
+		assert.equal(slackCfg.channelId, "G_MOCK_MPDM");
+		assert.equal(slackCfg.teamId, "T_MOCK");
+		assert.equal(slackCfg.botUserId, "U_BOT");
+
+		const slackPing = await runCli(
+			[
+				"ping",
+				"@alice",
+				"--chat",
+				"slack-e2e-99aa",
+				"--title",
+				"Need staging key",
+				"--body",
+				"Blocked on Stripe staging webhook key.",
+				"--json",
+			],
+			{ cwd: projectDir, env: cliEnv },
+		);
+		assert.equal(slackPing.code, 0, slackPing.stderr);
+		const slackPingData = JSON.parse(slackPing.stdout);
+		assert.equal(slackPingData.slack.delivered, true);
+		assert.equal(slackPingData.slack.channelId, "G_MOCK_MPDM");
+		assert.equal(slackPingData.slack.threadTs, "1700000200.000001");
+
+		const postedMsg = receivedWebhooks.find((w) => w.path === "/slack/chat.postMessage");
+		assert.ok(postedMsg, "expected Slack chat.postMessage call");
+		assert.ok(JSON.parse(postedMsg.body).text.includes("<@U_ALICE>"));
+
+		// Human replies in the Slack group DM thread -> wakes waiting agent.
+		const tsSec = String(Math.floor(Date.now() / 1000));
+		const inboundBody = JSON.stringify({
+			type: "event_callback",
+			team_id: "T_MOCK",
+			event: {
+				type: "message",
+				channel: "G_MOCK_MPDM",
+				user: "U_BOB",
+				text: "Added to shared vault under staging/stripe.",
+				ts: "1700000200.000005",
+				thread_ts: "1700000200.000001",
+			},
+		});
+		const slackSig =
+			"v0=" +
+			crypto.createHmac("sha256", slackSecret).update(`v0:${tsSec}:${inboundBody}`).digest("hex");
+		const eventRes = await fetch(`${baseUrl}/api/integrations/slack/events`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"X-Slack-Request-Timestamp": tsSec,
+				"X-Slack-Signature": slackSig,
+			},
+			body: inboundBody,
+		});
+		assert.equal(eventRes.status, 200);
+		const eventJson = await eventRes.json();
+		assert.deepEqual(eventJson.notifiedChats, ["slack-e2e-99aa"]);
+
+		// Agent replies back via CLI -> mirrored into the same Slack thread.
+		const agentReply = await runCli(
+			[
+				"ping",
+				"reply",
+				slackPingData.ping.id,
+				"--chat",
+				"slack-e2e-99aa",
+				"--body",
+				"Got it, continuing deploy.",
+				"--json",
+			],
+			{ cwd: projectDir, env: cliEnv },
+		);
+		assert.equal(agentReply.code, 0, agentReply.stderr);
+		const agentReplyData = JSON.parse(agentReply.stdout);
+		assert.equal(agentReplyData.slack.delivered, true);
+		const threadPosts = receivedWebhooks
+			.filter((w) => w.path === "/slack/chat.postMessage")
+			.map((w) => JSON.parse(w.body));
+		assert.ok(
+			threadPosts.some(
+				(p) =>
+					p.thread_ts === "1700000200.000001" &&
+					String(p.text).includes("Got it, continuing deploy."),
+			),
+		);
 	});
 });
