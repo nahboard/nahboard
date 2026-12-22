@@ -222,8 +222,8 @@ export function buildSlackPingBlocks(
 		: `*${payload.title}*`;
 	const headerText = `${mention} · ${statusPrefix}${meta ? `\n_${meta}_` : ""}`;
 	const replyHint = ignorePrefix
-		? `Reply in this thread to answer the agent (prefix with \`${ignorePrefix}\` for side-chat) · \`${payload.pingId}\``
-		: `Reply in this thread to answer the agent · \`${payload.pingId}\``;
+		? `Reply in this thread to answer the agent (prefix with \`${ignorePrefix}\` for side-chat)`
+		: "Reply in this thread to answer the agent";
 
 	const blocks: Record<string, unknown>[] = [
 		{
@@ -445,4 +445,138 @@ export async function markSlackPingResolved(
 	}
 
 	await Promise.allSettled(tasks);
+}
+
+export interface SlackWorkspaceUser {
+	id: string;
+	name: string;
+	realName: string;
+	displayName: string;
+}
+
+export function buildSlackAppManifest(serverUrl: string, setupToken?: string) {
+	const base = serverUrl.replace(/\/+$/, "");
+	const eventsUrl = setupToken
+		? `${base}/api/integrations/slack/events?setup=${encodeURIComponent(setupToken)}`
+		: `${base}/api/integrations/slack/events`;
+
+	return {
+		display_information: {
+			name: "Nahboard",
+			description: "Two-way blocker pager between coding agents and your team's Slack group DM.",
+			background_color: "#20221e",
+		},
+		features: {
+			bot_user: {
+				display_name: "nahboard",
+				always_online: true,
+			},
+		},
+		oauth_config: {
+			scopes: {
+				bot: [
+					"chat:write",
+					"mpim:read",
+					"mpim:write",
+					"mpim:history",
+					"groups:history",
+					"channels:history",
+					"reactions:read",
+					"reactions:write",
+					"users:read",
+				],
+			},
+		},
+		settings: {
+			event_subscriptions: {
+				request_url: eventsUrl,
+				bot_events: ["message.mpim", "message.groups", "message.channels", "reaction_added"],
+			},
+			interactivity: {
+				is_enabled: true,
+				request_url: `${base}/api/integrations/slack/interactions`,
+			},
+			org_deploy_enabled: false,
+			socket_mode_enabled: false,
+			token_rotation_enabled: false,
+		},
+	};
+}
+
+export function buildSlackCreateUrl(manifest: ReturnType<typeof buildSlackAppManifest>): string {
+	return `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(manifest))}`;
+}
+
+export async function listSlackWorkspaceUsers(
+	botToken: string,
+	env?: Partial<RuntimeEnv>,
+): Promise<{ ok: true; users: SlackWorkspaceUser[] } | { ok: false; error: string }> {
+	const res = await slackApi<{
+		members?: Array<{
+			id?: string;
+			name?: string;
+			real_name?: string;
+			deleted?: boolean;
+			is_bot?: boolean;
+			profile?: { display_name?: string; real_name?: string };
+		}>;
+	}>(botToken, "users.list", { limit: 200 }, env);
+
+	if (!res.ok) {
+		return { ok: false, error: res.error ?? "users_list_failed" };
+	}
+
+	const users: SlackWorkspaceUser[] = [];
+	for (const m of res.data.members ?? []) {
+		if (!m.id || m.deleted || m.is_bot || m.id === "USLACKBOT") continue;
+		users.push({
+			id: m.id,
+			name: (m.name ?? "").trim(),
+			realName: (m.real_name ?? m.profile?.real_name ?? "").trim(),
+			displayName: (m.profile?.display_name ?? "").trim(),
+		});
+	}
+	return { ok: true, users };
+}
+
+function normalizeToken(value: string): string {
+	return value
+		.trim()
+		.toLowerCase()
+		.replace(/[^a-z0-9]/g, "");
+}
+
+// Matches Nahboard org members against Slack users by handle, display name, or first name.
+export function autoMapSlackUsers(
+	orgMembers: Array<{ handle: string; displayName: string }>,
+	slackUsers: SlackWorkspaceUser[],
+): { matched: Record<string, string>; unmatchedHandles: string[] } {
+	const matched: Record<string, string> = {};
+	const unmatchedHandles: string[] = [];
+
+	for (const member of orgMembers) {
+		const handle = member.handle.trim().toLowerCase();
+		const handleNorm = normalizeToken(handle);
+		const displayNorm = normalizeToken(member.displayName);
+		const firstNorm = normalizeToken(member.displayName.split(/\s+/)[0] ?? "");
+		const candidates = new Set([handleNorm, displayNorm, firstNorm].filter(Boolean));
+
+		const matches = slackUsers.filter((u) => {
+			const slackTokens = [
+				normalizeToken(u.name),
+				normalizeToken(u.displayName),
+				normalizeToken(u.realName),
+				normalizeToken(u.realName.split(/\s+/)[0] ?? ""),
+			].filter(Boolean);
+			return slackTokens.some((tok) => candidates.has(tok));
+		});
+
+		if (matches.length === 1) {
+			matched[handle] = matches[0].id;
+		} else {
+			unmatchedHandles.push(handle);
+		}
+	}
+
+	return { matched, unmatchedHandles };
 }

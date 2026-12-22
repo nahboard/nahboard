@@ -672,7 +672,9 @@ Notifications, Human Pager & Pluggable Notifiers:
   nahboard notifier remove <notifierId> [--json]
   nahboard notifier test [--title <t>] [--body <b>] [--json]
   nahboard slack status [--org <slug>] [--json]
-  nahboard slack setup --bot-token <xoxb-...> --signing-secret <secret> [--users <U1,U2>] [--channel <C...>] [--map <h=U1,h2=U2>] [--ignore-prefix <//>] [--no-verify] [--org <slug>] [--json]
+  nahboard slack manifest [--url <serverUrl>] [--format url|json] [--org <slug>] [--json]
+  nahboard slack setup --bot-token <xoxb-...> --signing-secret <secret> [--auto-map] [--users <U1,U2>] [--channel <C...>] [--map <h=U1,h2=U2>] [--ignore-prefix <//>] [--no-verify] [--org <slug>] [--json]
+  nahboard slack users [--org <slug>] [--json]
   nahboard slack remove [--org <slug>] [--json]
   nahboard notifications [--all] [--device <d>] [--org <slug>] [--chat <id>] [--json]
   nahboard ack <notificationId | --all> [--device <d>] [--org <slug>] [--chat <id>] [--json]
@@ -1301,6 +1303,54 @@ async function main() {
 			return;
 		}
 
+		if (sub === "manifest") {
+			const serverUrl = typeof flags.url === "string" ? flags.url.trim() : ctx.server;
+			const format = typeof flags.format === "string" ? flags.format.trim().toLowerCase() : "url";
+			const res = await apiRequest(
+				ctx.server,
+				ctx.token,
+				`/api/orgs/${encodeURIComponent(ctx.org)}/integrations/slack/manifest`,
+				{ method: "POST", body: JSON.stringify({ serverUrl }) },
+			);
+			if (asJson) {
+				printJson(res);
+				return;
+			}
+			if (format === "json") {
+				printJson(res.manifest);
+				return;
+			}
+			console.log(`1-click Slack App creation link for '${ctx.org}':`);
+			console.log(res.createUrl);
+			console.log("");
+			console.log("Next steps:");
+			console.log("  1. Open the link above -> pick your workspace -> Create and Install -> Allow");
+			console.log(
+				"  2. Copy Bot User OAuth Token (OAuth & Permissions) and Signing Secret (Basic Information)",
+			);
+			console.log(
+				"  3. Run: nahboard slack setup --bot-token xoxb-... --signing-secret ... --auto-map",
+			);
+			return;
+		}
+
+		if (sub === "users") {
+			const res = await apiRequest(
+				ctx.server,
+				ctx.token,
+				`/api/orgs/${encodeURIComponent(ctx.org)}/integrations/slack/users`,
+			);
+			if (asJson) {
+				printJson(res);
+				return;
+			}
+			console.log(`Slack workspace users (${res.users.length}):`);
+			for (const u of res.users) {
+				console.log(`  ${u.id}  @${u.name}${u.realName ? ` (${u.realName})` : ""}`);
+			}
+			return;
+		}
+
 		if (sub === "setup") {
 			const botToken =
 				typeof flags["bot-token"] === "string" ? flags["bot-token"].trim() : undefined;
@@ -1335,6 +1385,7 @@ async function main() {
 				...(channelId !== undefined ? { channelId } : {}),
 				...(groupDmUserIds !== undefined ? { groupDmUserIds } : {}),
 				...(userMap !== undefined ? { userMap } : {}),
+				...(flags["auto-map"] ? { autoMap: true } : {}),
 				...(ignorePrefix !== undefined ? { ignorePrefix } : {}),
 				...(flags["no-verify"] ? { verify: false } : {}),
 				...(flags.disable ? { enabled: false } : {}),
@@ -1353,6 +1404,18 @@ async function main() {
 				console.log(
 					`Configured Slack App for '${ctx.org}' (channel: ${s.channelId || "pending"}, mapped users: ${Object.keys(s.userMap ?? {}).length})`,
 				);
+				if (res.autoMapped && Object.keys(res.autoMapped).length > 0) {
+					console.log(
+						`  auto-mapped: ${Object.entries(res.autoMapped)
+							.map(([h, u]) => `@${h}=${u}`)
+							.join(", ")}`,
+					);
+				}
+				if (res.unmatchedHandles?.length) {
+					console.log(
+						`  unmatched handles (pass --map handle=U... if needed): ${res.unmatchedHandles.map((h) => `@${h}`).join(", ")}`,
+					);
+				}
 			}
 			return;
 		}
@@ -1370,7 +1433,7 @@ async function main() {
 			return;
 		}
 
-		die("Usage: nahboard slack <status|setup|remove>");
+		die("Usage: nahboard slack <status|manifest|setup|users|remove>");
 	}
 
 	if (cmd === "chat-id") {

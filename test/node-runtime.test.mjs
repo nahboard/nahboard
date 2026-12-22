@@ -64,6 +64,19 @@ describe("Nahboard standalone Node + SQLite server, local blobs, notifiers, and 
 				res.end(JSON.stringify({ ok: true, channel: { id: "G_MOCK_MPDM" } }));
 				return;
 			}
+			if (req.url === "/slack/users.list") {
+				res.end(
+					JSON.stringify({
+						ok: true,
+						members: [
+							{ id: "U_ALICE", name: "alice_dev", real_name: "Alice Rhodes", is_bot: false },
+							{ id: "U_BOB", name: "bob_dev", real_name: "Bob Richards", is_bot: false },
+							{ id: "U_BOT", name: "nahboard", is_bot: true },
+						],
+					}),
+				);
+				return;
+			}
 			if (req.url === "/slack/chat.postMessage") {
 				const parsed = JSON.parse(rawBody || "{}");
 				res.end(
@@ -289,6 +302,16 @@ describe("Nahboard standalone Node + SQLite server, local blobs, notifiers, and 
 		assert.equal(whoamiData.workspace.slug, "alpha");
 
 		// 7. End-to-end two-way Slack App group DM bridge via CLI + mock Slack Web API.
+		const manifestRes = await runCli(["slack", "manifest", "--json"], {
+			cwd: projectDir,
+			env: cliEnv,
+		});
+		assert.equal(manifestRes.code, 0, manifestRes.stderr);
+		const manifestJson = JSON.parse(manifestRes.stdout);
+		assert.ok(
+			manifestJson.createUrl.startsWith("https://api.slack.com/apps?new_app=1&manifest_json="),
+		);
+
 		const slackSecret = "slack_node_signing_secret";
 		const slackSetup = await runCli(
 			[
@@ -298,19 +321,21 @@ describe("Nahboard standalone Node + SQLite server, local blobs, notifiers, and 
 				"xoxb-mock-node-token",
 				"--signing-secret",
 				slackSecret,
-				"--users",
-				"U_ALICE,U_BOB",
+				"--auto-map",
 				"--map",
-				"alice=U_ALICE,bob=U_BOB",
+				"bob=U_BOB",
 				"--json",
 			],
 			{ cwd: projectDir, env: cliEnv },
 		);
 		assert.equal(slackSetup.code, 0, slackSetup.stderr);
-		const slackCfg = JSON.parse(slackSetup.stdout).slack;
+		const slackSetupJson = JSON.parse(slackSetup.stdout);
+		const slackCfg = slackSetupJson.slack;
 		assert.equal(slackCfg.channelId, "G_MOCK_MPDM");
 		assert.equal(slackCfg.teamId, "T_MOCK");
 		assert.equal(slackCfg.botUserId, "U_BOT");
+		assert.equal(slackCfg.userMap.alice, "U_ALICE");
+		assert.equal(slackCfg.userMap.bob, "U_BOB");
 
 		const slackPing = await runCli(
 			[
@@ -334,7 +359,12 @@ describe("Nahboard standalone Node + SQLite server, local blobs, notifiers, and 
 
 		const postedMsg = receivedWebhooks.find((w) => w.path === "/slack/chat.postMessage");
 		assert.ok(postedMsg, "expected Slack chat.postMessage call");
-		assert.ok(JSON.parse(postedMsg.body).text.includes("<@U_ALICE>"));
+		const postedBody = JSON.parse(postedMsg.body);
+		assert.ok(postedBody.text.includes("<@U_ALICE>"));
+		assert.ok(
+			!JSON.stringify(postedBody.blocks[1]).includes(slackPingData.ping.id),
+			"Slack footer context should not display raw png_ ID",
+		);
 
 		// Human replies in the Slack group DM thread -> wakes waiting agent.
 		const tsSec = String(Math.floor(Date.now() / 1000));

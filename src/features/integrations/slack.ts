@@ -6,7 +6,11 @@ import type { DbClient, DbPreparedStatement } from "../../lib/db.ts";
 import { scanForSecrets } from "../../lib/guardrails.ts";
 import { logEvent } from "../../lib/log.ts";
 import {
+	autoMapSlackUsers,
+	buildSlackAppManifest,
+	buildSlackCreateUrl,
 	findHandleForSlackUser,
+	listSlackWorkspaceUsers,
 	loadOrgSlackApp,
 	markSlackPingResolved,
 	parseStringList,
@@ -16,6 +20,7 @@ import {
 	verifySlackSignature,
 	type OrgSlackAppRow,
 	type SlackPingPayload,
+	type SlackWorkspaceUser,
 } from "../../lib/slack.ts";
 
 export const slackIntegrationRoutes = new Hono<AppBindings>();
@@ -27,8 +32,30 @@ interface PutSlackConfigBody {
 	channelId?: string;
 	groupDmUserIds?: string[];
 	userMap?: Record<string, string>;
+	autoMap?: boolean;
 	ignorePrefix?: string;
 	verify?: boolean;
+}
+
+interface ManifestRequestBody {
+	serverUrl?: string;
+}
+
+const SETUP_TOKEN_PREFIX = "setup:";
+const SETUP_TOKEN_TTL_MS = 30 * 60 * 1000;
+
+function isSetupPlaceholder(cfg: OrgSlackAppRow | null): boolean {
+	return Boolean(cfg && !cfg.bot_token && cfg.signing_secret.startsWith(SETUP_TOKEN_PREFIX));
+}
+
+function parseSetupTokenSecret(raw: string): { token: string; expiresAtMs: number } | null {
+	if (!raw.startsWith(SETUP_TOKEN_PREFIX)) return null;
+	const parts = raw.split(":");
+	if (parts.length < 3) return null;
+	const token = parts[1] ?? "";
+	const expiresAtMs = Number(parts[2]);
+	if (!token || !Number.isFinite(expiresAtMs)) return null;
+	return { token, expiresAtMs };
 }
 
 interface SlackEventEnvelope {
@@ -258,10 +285,86 @@ slackIntegrationRoutes.get("/api/orgs/:orgRef/integrations/slack", requireAuth, 
 	}
 
 	const cfg = await loadOrgSlackApp(db, resolved.access.orgId);
-	if (!cfg) {
+	if (!cfg || isSetupPlaceholder(cfg)) {
 		return c.json({ slack: { configured: false, enabled: false } });
 	}
 	return c.json({ slack: formatSlackConfig(cfg) });
+});
+
+// Generates a 1-click Slack App creation link + short-lived url_verification setup token.
+slackIntegrationRoutes.post(
+	"/api/orgs/:orgRef/integrations/slack/manifest",
+	requireAuth,
+	async (c) => {
+		const auth = c.get("auth");
+		const db = c.get("db");
+		const resolved = await resolveOrgAccess(db, auth, c.req.param("orgRef"));
+		if ("error" in resolved) {
+			return c.json({ error: resolved.error }, resolved.status);
+		}
+		if (resolved.access.role !== "owner") {
+			return c.json({ error: "Only organization owners can generate a Slack manifest" }, 403);
+		}
+
+		const input = await c.req.json<ManifestRequestBody>().catch(() => ({}) as ManifestRequestBody);
+		const reqOrigin = new URL(c.req.url).origin;
+		const serverUrl = (input.serverUrl ?? "").trim().replace(/\/+$/, "") || reqOrigin;
+
+		const existing = await loadOrgSlackApp(db, resolved.access.orgId);
+		let setupToken: string | undefined;
+		let setupTokenExpiresAt: string | null = null;
+
+		if (!existing || isSetupPlaceholder(existing)) {
+			setupToken = newId("stp");
+			const expiresAtMs = Date.now() + SETUP_TOKEN_TTL_MS;
+			setupTokenExpiresAt = new Date(expiresAtMs).toISOString();
+			const now = new Date().toISOString();
+			await db
+				.prepare(
+					`INSERT INTO org_slack_apps
+						(org_id, enabled, bot_token, signing_secret, team_id, bot_user_id, channel_id, group_dm_user_ids, user_map_json, ignore_prefix, created_at, updated_at)
+					VALUES (?, 0, '', ?, '', '', '', '[]', '{}', '//', ?, ?)
+					ON CONFLICT(org_id) DO UPDATE SET
+						signing_secret = excluded.signing_secret,
+						updated_at = excluded.updated_at`,
+				)
+				.bind(resolved.access.orgId, `${SETUP_TOKEN_PREFIX}${setupToken}:${expiresAtMs}`, now, now)
+				.run();
+		}
+
+		const manifest = buildSlackAppManifest(serverUrl, setupToken);
+		const createUrl = buildSlackCreateUrl(manifest);
+
+		return c.json({
+			serverUrl,
+			createUrl,
+			manifest,
+			setupTokenExpiresAt,
+		});
+	},
+);
+
+slackIntegrationRoutes.get("/api/orgs/:orgRef/integrations/slack/users", requireAuth, async (c) => {
+	const auth = c.get("auth");
+	const db = c.get("db");
+	const resolved = await resolveOrgAccess(db, auth, c.req.param("orgRef"));
+	if ("error" in resolved) {
+		return c.json({ error: resolved.error }, resolved.status);
+	}
+	if (resolved.access.role !== "owner") {
+		return c.json({ error: "Only organization owners can list Slack workspace users" }, 403);
+	}
+
+	const cfg = await loadOrgSlackApp(db, resolved.access.orgId);
+	if (!cfg || isSetupPlaceholder(cfg)) {
+		return c.json({ error: "Slack App is not configured for this organization" }, 404);
+	}
+
+	const listed = await listSlackWorkspaceUsers(cfg.bot_token, c.env);
+	if (!listed.ok) {
+		return c.json({ error: `Slack users.list failed: ${listed.error}` }, 400);
+	}
+	return c.json({ users: listed.users });
 });
 
 slackIntegrationRoutes.put("/api/orgs/:orgRef/integrations/slack", requireAuth, async (c) => {
@@ -276,7 +379,8 @@ slackIntegrationRoutes.put("/api/orgs/:orgRef/integrations/slack", requireAuth, 
 	}
 
 	const input = await c.req.json<PutSlackConfigBody>().catch(() => ({}) as PutSlackConfigBody);
-	const existing = await loadOrgSlackApp(db, resolved.access.orgId);
+	const rawExisting = await loadOrgSlackApp(db, resolved.access.orgId);
+	const existing = isSetupPlaceholder(rawExisting) ? null : rawExisting;
 
 	const botToken = (input.botToken ?? existing?.bot_token ?? "").trim();
 	const signingSecret = (input.signingSecret ?? existing?.signing_secret ?? "").trim();
@@ -287,21 +391,53 @@ slackIntegrationRoutes.put("/api/orgs/:orgRef/integrations/slack", requireAuth, 
 		return c.json({ error: "signingSecret is required" }, 400);
 	}
 
-	const normalizedUserMap: Record<string, string> =
+	let normalizedUserMap: Record<string, string> =
 		input.userMap !== undefined
 			? parseUserMap(JSON.stringify(input.userMap))
 			: parseUserMap(existing?.user_map_json);
 
+	let autoMapped: Record<string, string> | undefined;
+	let unmatchedHandles: string[] | undefined;
+	let slackUsers: SlackWorkspaceUser[] | undefined;
+
+	if (input.autoMap && input.verify !== false) {
+		const [membersRes, listed] = await Promise.all([
+			db
+				.prepare(
+					`SELECT u.handle, u.display_name
+					FROM users u
+					JOIN org_members om ON om.user_id = u.id
+					WHERE om.org_id = ?`,
+				)
+				.bind(resolved.access.orgId)
+				.all<{ handle: string; display_name: string }>(),
+			listSlackWorkspaceUsers(botToken, c.env),
+		]);
+		if (!listed.ok) {
+			return c.json({ error: `Slack users.list failed during --auto-map: ${listed.error}` }, 400);
+		}
+		slackUsers = listed.users;
+		const mapped = autoMapSlackUsers(
+			(membersRes.results ?? []).map((m) => ({ handle: m.handle, displayName: m.display_name })),
+			listed.users,
+		);
+		autoMapped = mapped.matched;
+		unmatchedHandles = mapped.unmatchedHandles;
+		normalizedUserMap = { ...mapped.matched, ...normalizedUserMap };
+	}
+
 	const groupDmUsers =
 		input.groupDmUserIds !== undefined
 			? [...new Set(input.groupDmUserIds.map((u) => String(u ?? "").trim()).filter(Boolean))]
-			: parseStringList(existing?.group_dm_user_ids);
+			: input.autoMap && Object.keys(normalizedUserMap).length > 0
+				? [...new Set(Object.values(normalizedUserMap))]
+				: parseStringList(existing?.group_dm_user_ids);
 
-	// Clear cached channel_id if groupDmUserIds changed without an explicit channelId.
+	// Clear cached channel_id if groupDmUserIds or autoMap changed without an explicit channelId.
 	let channelId =
 		input.channelId !== undefined
 			? input.channelId.trim()
-			: input.groupDmUserIds !== undefined
+			: input.groupDmUserIds !== undefined || input.autoMap
 				? ""
 				: (existing?.channel_id ?? "").trim();
 
@@ -396,7 +532,10 @@ slackIntegrationRoutes.put("/api/orgs/:orgRef/integrations/slack", requireAuth, 
 		enabled: Boolean(finalCfg.enabled),
 	});
 
-	return c.json({ slack: formatSlackConfig(finalCfg) });
+	return c.json({
+		slack: formatSlackConfig(finalCfg),
+		...(autoMapped ? { autoMapped, unmatchedHandles, slackUsers } : {}),
+	});
 });
 
 slackIntegrationRoutes.delete("/api/orgs/:orgRef/integrations/slack", requireAuth, async (c) => {
@@ -431,6 +570,24 @@ slackIntegrationRoutes.post("/api/integrations/slack/events", async (c) => {
 
 	const timestamp = c.req.header("X-Slack-Request-Timestamp");
 	const signature = c.req.header("X-Slack-Signature");
+
+	// Allow url_verification via short-lived ?setup=<token> during first-time manifest install.
+	const setupTokenParam = (c.req.query("setup") ?? "").trim();
+	if (payload.type === "url_verification" && setupTokenParam) {
+		const placeholders = await db
+			.prepare(
+				"SELECT org_id, signing_secret FROM org_slack_apps WHERE bot_token = '' AND signing_secret LIKE 'setup:%'",
+			)
+			.all<{ org_id: string; signing_secret: string }>();
+		const nowMs = Date.now();
+		for (const row of placeholders.results ?? []) {
+			const parsed = parseSetupTokenSecret(row.signing_secret);
+			if (parsed && parsed.token === setupTokenParam && parsed.expiresAtMs > nowMs) {
+				return c.json({ challenge: payload.challenge ?? "" });
+			}
+		}
+	}
+
 	const cfg = await verifyWebhookForOrg(db, payload.team_id, timestamp, signature, rawBody);
 	if (!cfg) {
 		return c.json({ error: "Invalid Slack signature" }, 401);

@@ -11,7 +11,12 @@ import generalizeSql from "../migrations/0008_generalize_storage_and_notifiers.s
 import slackAppSql from "../migrations/0009_slack_app.sql?raw";
 import { splitSqlStatements } from "../src/lib/db.ts";
 import { formatNotifierRequest } from "../src/lib/notifiers.ts";
-import { signSlackRequest, verifySlackSignature } from "../src/lib/slack.ts";
+import {
+	autoMapSlackUsers,
+	buildSlackPingBlocks,
+	signSlackRequest,
+	verifySlackSignature,
+} from "../src/lib/slack.ts";
 import { sanitizeBlobKey, signS3Request } from "../src/lib/storage.ts";
 
 async function req(
@@ -850,6 +855,64 @@ describe("Nahboard: Organizations -> Workspaces -> Channels + D1 FTS5", () => {
 		const teamId = "T_TEST_TEAM";
 		const groupDmChannel = "G_GROUP_DM_1";
 		const threadTs = "1700000100.000200";
+
+		// 0. 1-click manifest generator creates a temporary setup token that passes url_verification before signingSecret is saved.
+		const manifestRes = await req(`/api/orgs/${orgSlug}/integrations/slack/manifest`, {
+			method: "POST",
+			token: aliceToken,
+			body: { serverUrl: "https://nahboard.local" },
+		});
+		expect(manifestRes.status).toBe(200);
+		const manifestData = manifestRes.data as {
+			createUrl: string;
+			manifest: {
+				oauth_config: { scopes: { bot: string[] } };
+				settings: { event_subscriptions: { request_url: string } };
+			};
+		};
+		expect(manifestData.createUrl).toContain("https://api.slack.com/apps?new_app=1&manifest_json=");
+		expect(manifestData.manifest.oauth_config.scopes.bot).toContain("users:read");
+		const eventsUrl = new URL(manifestData.manifest.settings.event_subscriptions.request_url);
+		expect(eventsUrl.searchParams.get("setup")).toMatch(/^stp_/);
+
+		const setupChallenge = await req(`${eventsUrl.pathname}${eventsUrl.search}`, {
+			method: "POST",
+			body: { type: "url_verification", challenge: "chal_first_install" },
+		});
+		expect(setupChallenge.status).toBe(200);
+		expect(setupChallenge.data).toEqual({ challenge: "chal_first_install" });
+
+		// Verify auto-map helper matches by handle/first name and ping blocks omit raw png_ IDs.
+		const autoMapped = autoMapSlackUsers(
+			[
+				{ handle: "alice", displayName: "Alice" },
+				{ handle: "bob", displayName: "Bob" },
+			],
+			[
+				{ id: "U_ALICE", name: "alice.dev", realName: "Alice Smith", displayName: "" },
+				{ id: "U_BOB", name: "bobby", realName: "Bob Jones", displayName: "bob" },
+			],
+		);
+		expect(autoMapped).toEqual({
+			matched: { alice: "U_ALICE", bob: "U_BOB" },
+			unmatchedHandles: [],
+		});
+		const blocks = buildSlackPingBlocks(
+			{
+				pingId: "png_internal_hidden",
+				orgId: "org_1",
+				orgSlug: "acme",
+				targetHandle: "alice",
+				senderChatId: "dev-1",
+				subtitle: "dev-1",
+				location: "acme · blocker",
+				title: "Need approval",
+				body: "Ready",
+			},
+			"<@U_ALICE>",
+			"//",
+		);
+		expect(JSON.stringify(blocks[1])).not.toContain("png_internal_hidden");
 
 		// 1. Configure org Slack App (skipping live slack.com auth.test in unit test).
 		const saved = await req(`/api/orgs/${orgSlug}/integrations/slack`, {
