@@ -307,6 +307,8 @@ slackIntegrationRoutes.post(
 			return c.json({ error: "Only organization owners can generate a Slack manifest" }, 403);
 		}
 
+		if (!(await getOrgPlan(db, c.env, resolved.access.orgId)).limits.features.slackBridge)
+			return c.json({ error: "Slack requires Pro or Team" }, 402);
 		const input = await c.req.json<ManifestRequestBody>().catch(() => ({}) as ManifestRequestBody);
 		const reqOrigin = new URL(c.req.url).origin;
 		const serverUrl = (input.serverUrl ?? "").trim().replace(/\/+$/, "") || reqOrigin;
@@ -356,6 +358,8 @@ slackIntegrationRoutes.get("/api/orgs/:orgRef/integrations/slack/users", require
 		return c.json({ error: "Only organization owners can list Slack workspace users" }, 403);
 	}
 
+	if (!(await getOrgPlan(db, c.env, resolved.access.orgId)).limits.features.slackBridge)
+		return c.json({ error: "Slack requires Pro or Team" }, 402);
 	const cfg = await loadOrgSlackApp(db, resolved.access.orgId);
 	if (!cfg || isSetupPlaceholder(cfg)) {
 		return c.json({ error: "Slack App is not configured for this organization" }, 404);
@@ -606,6 +610,8 @@ slackIntegrationRoutes.post("/api/integrations/slack/events", async (c) => {
 	if (!cfg) {
 		return c.json({ error: "Invalid Slack signature" }, 401);
 	}
+	if (!(await getOrgPlan(db, c.env, cfg.org_id)).limits.features.slackBridge)
+		return c.json({ ok: true, ignored: "unavailable" });
 
 	if (payload.type === "url_verification") {
 		return c.json({ challenge: payload.challenge ?? "" });
@@ -792,6 +798,8 @@ slackIntegrationRoutes.post("/api/integrations/slack/interactions", async (c) =>
 	if (!cfg) {
 		return c.json({ error: "Invalid Slack signature" }, 401);
 	}
+	if (!(await getOrgPlan(db, c.env, cfg.org_id)).limits.features.slackBridge)
+		return c.json({ ok: true, ignored: "unavailable" });
 
 	const action = payload.actions?.find((a) => a.action_id === "nahboard_resolve_ping");
 	const pingId = action?.value?.trim();

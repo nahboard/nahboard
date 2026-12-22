@@ -1,8 +1,10 @@
 import { Hono } from "hono";
 import type { AppBindings } from "../../types.ts";
 import { requireAuth, resolveOrgAccess } from "../../lib/auth.ts";
+import { newId, generateToken } from "../../lib/crypto.ts";
+import type { DbPreparedStatement } from "../../lib/db.ts";
 import { logEvent } from "../../lib/log.ts";
-import { getOrgPlan, getOrgUsage, recordAuditLog } from "../../lib/plans.ts";
+import { getOrgPlan, getOrgUsage, isHostedMode } from "../../lib/plans.ts";
 import {
 	isStripeConfigured,
 	mapStripeItemsToPlan,
@@ -28,6 +30,9 @@ billingRoutes.get("/api/orgs/:orgRef/billing", requireAuth, async (c) => {
 
 	return c.json({
 		stripeConfigured: isStripeConfigured(c.env),
+		checkoutAvailable:
+			!plan.subscription?.stripe_subscription_id ||
+			["canceled", "incomplete_expired"].includes(plan.status),
 		org: {
 			id: resolved.access.orgId,
 			slug: resolved.access.orgSlug,
@@ -73,6 +78,11 @@ billingRoutes.post("/api/orgs/:orgRef/billing/checkout", requireAuth, async (c) 
 	}
 
 	const body = await c.req.json<CheckoutBody>().catch(() => ({}) as CheckoutBody);
+	if (
+		!["pro", "team"].includes(body?.tier ?? "") ||
+		(body.interval !== undefined && !["monthly", "yearly"].includes(body.interval))
+	)
+		return c.json({ error: "Invalid tier or interval" }, 400);
 	const tier = body.tier === "team" ? "team" : "pro";
 	const interval = body.interval === "yearly" ? "yearly" : "monthly";
 	const priceId =
@@ -88,8 +98,21 @@ billingRoutes.post("/api/orgs/:orgRef/billing/checkout", requireAuth, async (c) 
 		return c.json({ error: `Stripe price ID is not configured for ${tier} (${interval})` }, 501);
 	}
 
-	const baseUrl =
-		(c.env.APP_BASE_URL ?? "").trim().replace(/\/+$/, "") || new URL(c.req.url).origin;
+	if (!c.env.APP_BASE_URL?.trim())
+		return c.json({ error: "Configure APP_BASE_URL for Stripe billing" }, 503);
+	const baseUrl = new URL(c.env.APP_BASE_URL.trim()).origin;
+	for (const target of [body.successUrl, body.cancelUrl]) {
+		if (target === undefined) continue;
+		if (
+			typeof target !== "string" ||
+			!URL.canParse(target) ||
+			!["https:", "http:"].includes(new URL(target).protocol) ||
+			new URL(target).origin !== new URL(baseUrl).origin ||
+			new URL(target).username ||
+			new URL(target).password
+		)
+			return c.json({ error: "Invalid billing return URL" }, 400);
+	}
 	const successUrl =
 		body.successUrl?.trim() ||
 		`${baseUrl}/?org=${encodeURIComponent(resolved.access.orgSlug)}&billing=success`;
@@ -98,7 +121,37 @@ billingRoutes.post("/api/orgs/:orgRef/billing/checkout", requireAuth, async (c) 
 		`${baseUrl}/?org=${encodeURIComponent(resolved.access.orgSlug)}&billing=cancel`;
 
 	const plan = await getOrgPlan(db, c.env, resolved.access.orgId);
+	if (
+		plan.subscription?.stripe_subscription_id &&
+		!["canceled", "incomplete_expired"].includes(plan.status)
+	)
+		return c.json({ error: "Manage the existing subscription in the billing portal" }, 409);
+	if (
+		[body.extraSeats ?? 0, body.extraStorageBlocks ?? 0].some(
+			(value) => !Number.isSafeInteger(value) || value < 0,
+		)
+	)
+		return c.json({ error: "Invalid add-on quantity" }, 400);
+	if (
+		(body.extraSeats || body.extraStorageBlocks) &&
+		(tier !== "team" ||
+			interval !== "monthly" ||
+			(body.extraSeats && !c.env.STRIPE_PRICE_TEAM_SEAT_MONTHLY?.trim()) ||
+			(body.extraStorageBlocks && !c.env.STRIPE_PRICE_STORAGE_50GB?.trim()))
+	)
+		return c.json({ error: "Requested add-on unavailable" }, 400);
+	// A signed event from another integration sharing this Stripe account must
+	// never establish a customer association just by naming a Nahboard org.
+	const now = new Date().toISOString();
+	const checkout = await db
+		.prepare(`INSERT INTO org_subscriptions(org_id,created_at,updated_at,checkout_ref)
+        VALUES(?,?,?,?) ON CONFLICT(org_id) DO UPDATE SET checkout_ref=CASE WHEN checkout_ref='' THEN excluded.checkout_ref ELSE checkout_ref END
+        WHERE stripe_subscription_id='' OR status IN ('canceled','incomplete_expired') RETURNING checkout_ref`)
+		.bind(resolved.access.orgId, now, now, generateToken("checkout"))
+		.first<{ checkout_ref: string }>();
+	if (!checkout) return c.json({ error: "Subscription already exists" }, 409);
 	const params: Record<string, string> = {
+		"subscription_data[metadata][nahboard_checkout]": checkout.checkout_ref,
 		mode: "subscription",
 		success_url: successUrl,
 		cancel_url: cancelUrl,
@@ -138,10 +191,7 @@ billingRoutes.post("/api/orgs/:orgRef/billing/checkout", requireAuth, async (c) 
 		params,
 	);
 	if (!res.ok || !res.data.url) {
-		return c.json(
-			{ error: res.data.error?.message || `Stripe checkout failed (${res.status})` },
-			502,
-		);
+		return c.json({ error: `Stripe checkout failed (${res.status})` }, 502);
 	}
 
 	return c.json({ sessionId: res.data.id ?? null, url: res.data.url });
@@ -168,8 +218,9 @@ billingRoutes.post("/api/orgs/:orgRef/billing/portal", requireAuth, async (c) =>
 		return c.json({ error: "No active Stripe customer found for this organization" }, 404);
 	}
 
-	const baseUrl =
-		(c.env.APP_BASE_URL ?? "").trim().replace(/\/+$/, "") || new URL(c.req.url).origin;
+	if (!c.env.APP_BASE_URL?.trim())
+		return c.json({ error: "Configure APP_BASE_URL for Stripe billing" }, 503);
+	const baseUrl = new URL(c.env.APP_BASE_URL.trim()).origin;
 	const res = await stripeRequest<{ url?: string; error?: { message?: string } }>(
 		c.env,
 		"POST",
@@ -180,15 +231,13 @@ billingRoutes.post("/api/orgs/:orgRef/billing/portal", requireAuth, async (c) =>
 		},
 	);
 	if (!res.ok || !res.data.url) {
-		return c.json(
-			{ error: res.data.error?.message || `Stripe portal failed (${res.status})` },
-			502,
-		);
+		return c.json({ error: `Stripe portal failed (${res.status})` }, 502);
 	}
 	return c.json({ url: res.data.url });
 });
 
 interface StripeEventEnvelope {
+	created?: number;
 	id?: string;
 	type?: string;
 	data?: {
@@ -197,6 +246,7 @@ interface StripeEventEnvelope {
 			client_reference_id?: string;
 			customer?: string;
 			subscription?: string;
+			parent?: { subscription_details?: { subscription?: string } };
 			status?: string;
 			current_period_end?: number;
 			metadata?: Record<string, string | undefined>;
@@ -212,7 +262,7 @@ interface StripeEventEnvelope {
 
 billingRoutes.post("/api/webhooks/stripe", async (c) => {
 	const secret = (c.env.STRIPE_WEBHOOK_SECRET ?? "").trim();
-	if (!secret) {
+	if (!secret || !isHostedMode(c.env)) {
 		return c.json({ error: "Stripe webhook secret is not configured" }, 501);
 	}
 
@@ -224,171 +274,140 @@ billingRoutes.post("/api/webhooks/stripe", async (c) => {
 		return c.json({ error: "Invalid Stripe signature" }, 401);
 	}
 
-	const event = JSON.parse(rawBody) as StripeEventEnvelope;
-	const eventId = event.id ?? "";
-	const eventType = event.type ?? "";
-	if (!eventId || !eventType) {
-		return c.json({ error: "Invalid Stripe event payload" }, 400);
+	let event: StripeEventEnvelope;
+	try {
+		event = JSON.parse(rawBody) as StripeEventEnvelope;
+	} catch {
+		return c.json({ error: "Invalid Stripe payload" }, 400);
 	}
-
+	const eventId = event?.id;
+	const eventType = event?.type;
+	const created = event?.created;
+	if (
+		typeof eventId !== "string" ||
+		!eventId ||
+		typeof eventType !== "string" ||
+		!eventType ||
+		typeof created !== "number" ||
+		!Number.isSafeInteger(created) ||
+		created <= 0
+	)
+		return c.json({ error: "Invalid Stripe event" }, 400);
 	const db = c.get("db");
-	const seen = await db
-		.prepare("SELECT event_id FROM stripe_webhook_events WHERE event_id = ? LIMIT 1")
-		.bind(eventId)
-		.first<{ event_id: string }>();
-	if (seen) {
-		return c.json({ ok: true, duplicate: true });
-	}
-
-	const obj = event.data?.object ?? {};
+	const seen = () =>
+		db.prepare("SELECT 1 FROM stripe_webhook_events WHERE event_id=?").bind(eventId).first();
+	if (await seen()) return c.json({ ok: true, duplicate: true });
+	const obj = event.data?.object;
 	const now = new Date().toISOString();
-
-	if (eventType === "checkout.session.completed") {
-		const orgId = obj.metadata?.org_id || obj.client_reference_id || "";
-		const tierRaw = obj.metadata?.plan_tier;
-		const planTier = tierRaw === "team" ? "team" : "pro";
-		const customerId = typeof obj.customer === "string" ? obj.customer : "";
-		const subscriptionId = typeof obj.subscription === "string" ? obj.subscription : "";
-
-		if (orgId) {
-			await db
-				.prepare(
-					`INSERT INTO org_subscriptions
-						(org_id, plan_tier, status, seat_limit, extra_blob_gb, stripe_customer_id, stripe_subscription_id, created_at, updated_at)
-					VALUES (?, ?, 'active', ?, 0, ?, ?, ?, ?)
-					ON CONFLICT(org_id) DO UPDATE SET
-						plan_tier = excluded.plan_tier,
-						status = 'active',
-						seat_limit = COALESCE(excluded.seat_limit, org_subscriptions.seat_limit),
-						stripe_customer_id = CASE WHEN excluded.stripe_customer_id != '' THEN excluded.stripe_customer_id ELSE org_subscriptions.stripe_customer_id END,
-						stripe_subscription_id = CASE WHEN excluded.stripe_subscription_id != '' THEN excluded.stripe_subscription_id ELSE org_subscriptions.stripe_subscription_id END,
-						updated_at = excluded.updated_at`,
-				)
-				.bind(orgId, planTier, planTier === "team" ? 5 : null, customerId, subscriptionId, now, now)
-				.run();
-
-			await recordAuditLog(db, {
-				orgId,
-				actorUserId: null,
-				action: "billing.checkout_completed",
-				targetType: "subscription",
-				targetId: subscriptionId,
-				detail: { planTier, eventId },
-			});
-		}
-	} else if (
-		eventType === "customer.subscription.created" ||
-		eventType === "customer.subscription.updated" ||
-		eventType === "customer.subscription.deleted"
+	const statements: DbPreparedStatement[] = [];
+	// Checkout completion alone is not proof of payment. Only subscription line items grant access.
+	const failed = eventType === "invoice.payment_failed";
+	const deleted = eventType === "customer.subscription.deleted";
+	if (
+		obj &&
+		(failed ||
+			deleted ||
+			eventType === "customer.subscription.created" ||
+			eventType === "customer.subscription.updated")
 	) {
-		const subscriptionId = obj.id ?? "";
-		const customerId = typeof obj.customer === "string" ? obj.customer : "";
-		let orgId = obj.metadata?.org_id ?? "";
-
-		if (!orgId && (subscriptionId || customerId)) {
-			const existing = await db
+		const sub = failed
+			? (obj.subscription ?? obj.parent?.subscription_details?.subscription)
+			: obj.id;
+		const customer = obj.customer;
+		if (typeof sub === "string" && sub && typeof customer === "string" && customer) {
+			const known = await db
 				.prepare(
-					`SELECT org_id FROM org_subscriptions
-					WHERE (stripe_subscription_id != '' AND stripe_subscription_id = ?)
-						OR (stripe_customer_id != '' AND stripe_customer_id = ?)
-					LIMIT 1`,
+					"SELECT org_id FROM org_subscriptions WHERE stripe_subscription_id=? AND stripe_customer_id=?",
 				)
-				.bind(subscriptionId, customerId)
+				.bind(sub, customer)
 				.first<{ org_id: string }>();
-			orgId = existing?.org_id ?? "";
-		}
-
-		if (orgId) {
-			const items = (obj.items?.data ?? []).map((i) => ({
-				priceId: i.price?.id ?? "",
-				quantity: Number(i.quantity ?? 1),
-			}));
-			const mapped = mapStripeItemsToPlan(c.env, items);
-			const nextTier =
-				eventType === "customer.subscription.deleted"
-					? "free"
-					: mapped.planTier !== "free"
-						? mapped.planTier
-						: obj.metadata?.plan_tier === "team"
-							? "team"
-							: obj.metadata?.plan_tier === "pro"
-								? "pro"
-								: "free";
-			const nextStatus =
-				eventType === "customer.subscription.deleted" ? "canceled" : (obj.status ?? "active");
-			const periodEnd = obj.current_period_end
-				? new Date(obj.current_period_end * 1000).toISOString()
-				: null;
-
-			await db
-				.prepare(
-					`INSERT INTO org_subscriptions
-						(org_id, plan_tier, status, seat_limit, extra_blob_gb, stripe_customer_id, stripe_subscription_id, current_period_end, created_at, updated_at)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-					ON CONFLICT(org_id) DO UPDATE SET
-						plan_tier = excluded.plan_tier,
-						status = excluded.status,
-						seat_limit = excluded.seat_limit,
-						extra_blob_gb = excluded.extra_blob_gb,
-						stripe_customer_id = CASE WHEN excluded.stripe_customer_id != '' THEN excluded.stripe_customer_id ELSE org_subscriptions.stripe_customer_id END,
-						stripe_subscription_id = CASE WHEN excluded.stripe_subscription_id != '' THEN excluded.stripe_subscription_id ELSE org_subscriptions.stripe_subscription_id END,
-						current_period_end = excluded.current_period_end,
-						updated_at = excluded.updated_at`,
-				)
-				.bind(
-					orgId,
-					nextTier,
-					nextStatus,
-					mapped.seatLimit,
-					mapped.extraBlobGb,
-					customerId,
-					subscriptionId,
-					periodEnd,
-					now,
-					now,
-				)
-				.run();
-
-			await recordAuditLog(db, {
-				orgId,
-				actorUserId: null,
-				action: `billing.${eventType.replace("customer.", "")}`,
-				targetType: "subscription",
-				targetId: subscriptionId,
-				detail: { planTier: nextTier, status: nextStatus, extraBlobGb: mapped.extraBlobGb },
-			});
-		}
-	} else if (eventType === "invoice.payment_failed") {
-		const customerId = typeof obj.customer === "string" ? obj.customer : "";
-		if (customerId) {
-			const existing = await db
-				.prepare("SELECT org_id FROM org_subscriptions WHERE stripe_customer_id = ? LIMIT 1")
-				.bind(customerId)
-				.first<{ org_id: string }>();
-			if (existing) {
-				await db
-					.prepare(
-						"UPDATE org_subscriptions SET status = 'past_due', updated_at = ? WHERE org_id = ?",
-					)
-					.bind(now, existing.org_id)
-					.run();
-				await recordAuditLog(db, {
-					orgId: existing.org_id,
-					actorUserId: null,
-					action: "billing.payment_failed",
-					targetType: "customer",
-					targetId: customerId,
-				});
+			const binding = obj.metadata?.nahboard_checkout;
+			const orgId = known?.org_id || (failed || !binding ? null : obj.metadata?.org_id);
+			if (orgId && (!known || failed || !obj.metadata?.org_id || obj.metadata.org_id === orgId)) {
+				const mapped = mapStripeItemsToPlan(
+					c.env,
+					(obj.items?.data ?? []).map((item) => ({
+						priceId: item.price?.id ?? "",
+						quantity: item.quantity ?? 1,
+					})),
+				);
+				const status = failed ? "past_due" : deleted ? "canceled" : obj.status || "incomplete";
+				const tier = deleted ? "free" : mapped.planTier;
+				const periodEnd = obj.current_period_end
+					? new Date(obj.current_period_end * 1000).toISOString()
+					: null;
+				if (failed) {
+					statements.push(
+						db
+							.prepare(`UPDATE org_subscriptions SET status='past_due',updated_at=?,stripe_event_created=?
+                        WHERE org_id=? AND stripe_subscription_id=? AND stripe_customer_id=? AND stripe_event_created<=? AND status!='canceled'`)
+							.bind(now, created, orgId, sub, customer, created),
+					);
+				} else {
+					statements.push(
+						db
+							.prepare(`INSERT INTO org_subscriptions (org_id,plan_tier,status,seat_limit,extra_blob_gb,stripe_customer_id,stripe_subscription_id,current_period_end,created_at,updated_at,stripe_event_created)
+                        SELECT id,?,?,?,?,?,?,?,?,?,? FROM organizations WHERE id=?
+                        AND EXISTS (SELECT 1 FROM org_subscriptions s WHERE s.org_id=organizations.id AND
+                            ((s.stripe_subscription_id=? AND s.stripe_customer_id=?) OR (s.checkout_ref!='' AND s.checkout_ref=?)))
+                        AND NOT EXISTS (SELECT 1 FROM org_subscriptions WHERE org_id!=? AND (stripe_subscription_id=? OR stripe_customer_id=?))
+                        ON CONFLICT(org_id) DO UPDATE SET plan_tier=excluded.plan_tier,status=excluded.status,checkout_ref='',
+                            seat_limit=excluded.seat_limit,extra_blob_gb=excluded.extra_blob_gb,stripe_customer_id=excluded.stripe_customer_id,
+                            stripe_subscription_id=excluded.stripe_subscription_id,current_period_end=excluded.current_period_end,
+                            updated_at=excluded.updated_at,stripe_event_created=excluded.stripe_event_created
+                        WHERE (stripe_customer_id='' OR stripe_customer_id=excluded.stripe_customer_id)
+                            AND (stripe_subscription_id='' OR (stripe_subscription_id=excluded.stripe_subscription_id AND status!='canceled')
+                                OR (status IN ('canceled','incomplete_expired') AND stripe_subscription_id!=excluded.stripe_subscription_id AND excluded.status!='canceled'))
+                            AND (stripe_event_created<excluded.stripe_event_created OR (stripe_event_created=excluded.stripe_event_created
+                                AND (excluded.status NOT IN ('active','trialing') OR status IN ('active','trialing','incomplete'))))`)
+							.bind(
+								tier,
+								status,
+								deleted ? null : mapped.seatLimit,
+								deleted ? 0 : mapped.extraBlobGb,
+								customer,
+								sub,
+								periodEnd,
+								now,
+								now,
+								created,
+								orgId,
+								sub,
+								customer,
+								binding ?? "",
+								orgId,
+								sub,
+								customer,
+							),
+					);
+				}
+				statements.push(
+					db
+						.prepare(`INSERT INTO audit_logs(id,org_id,action,target_type,target_id,detail_json,created_at)
+                    SELECT ?,?,?,'subscription',?,?,? WHERE changes()=1`)
+						.bind(
+							newId("aud"),
+							orgId,
+							"billing." + eventType,
+							sub,
+							JSON.stringify({ eventId, status }),
+							now,
+						),
+				);
 			}
 		}
 	}
-
-	await db
-		.prepare(
-			"INSERT INTO stripe_webhook_events (event_id, event_type, processed_at) VALUES (?, ?, ?)",
-		)
-		.bind(eventId, eventType, now)
-		.run();
-
+	// Unique insert last: a concurrent duplicate rolls back its whole transaction, including audit.
+	statements.push(
+		db
+			.prepare("INSERT INTO stripe_webhook_events (event_id,event_type,processed_at) VALUES(?,?,?)")
+			.bind(eventId, eventType, now),
+	);
+	try {
+		await db.batch(statements);
+	} catch (error) {
+		if (await seen()) return c.json({ ok: true, duplicate: true });
+		throw error;
+	}
 	return c.json({ ok: true, eventId });
 });

@@ -10,7 +10,9 @@ import type {
 import { sha256Hex, slugify } from "./crypto.ts";
 import type { DbClient } from "./db.ts";
 
-export const SESSION_COOKIE_NAME = "nahboard_session";
+export function sessionCookieName(url: string) {
+	return url.startsWith("https:") ? "__Host-nahboard_session" : "nahboard_session";
+}
 
 interface TokenLookupRow {
 	token_id: string;
@@ -81,7 +83,11 @@ export function extractCookieValue(cookieHeader: string | undefined, name: strin
 		if (idx === -1) continue;
 		const k = part.slice(0, idx).trim();
 		if (k === name) {
-			return decodeURIComponent(part.slice(idx + 1).trim());
+			try {
+				return decodeURIComponent(part.slice(idx + 1).trim());
+			} catch {
+				return null;
+			}
 		}
 	}
 	return null;
@@ -104,6 +110,7 @@ export async function authenticateToken(
 			FROM api_tokens t
 			JOIN users u ON u.id = t.user_id
 			WHERE t.token_hash = ? AND t.revoked_at IS NULL
+            AND (t.org_id IS NULL OR EXISTS (SELECT 1 FROM org_members m WHERE m.org_id = t.org_id AND m.user_id = t.user_id))
 			LIMIT 1`,
 		)
 		.bind(tokenHash)
@@ -143,7 +150,7 @@ export async function authenticateSession(
 		.first<SessionLookupRow>();
 
 	if (!row) return null;
-	if (Date.parse(row.expires_at) <= Date.now()) return null;
+	if (!(Date.parse(row.expires_at) > Date.now())) return null;
 	return {
 		tokenId: row.session_id,
 		tokenLabel: "web-session",
@@ -158,6 +165,8 @@ export async function authenticateSession(
 export const requireAuth = createMiddleware<AppBindings>(async (c, next) => {
 	const db = c.get("db");
 	const token = extractBearerToken(c.req.header("Authorization"));
+	if (c.req.header("Authorization") !== undefined && !token)
+		return c.json({ error: "Invalid Authorization header" }, 401);
 	if (token) {
 		const auth = await authenticateToken(db, token);
 		if (!auth) {
@@ -168,7 +177,10 @@ export const requireAuth = createMiddleware<AppBindings>(async (c, next) => {
 		return;
 	}
 
-	const sessionCookie = extractCookieValue(c.req.header("Cookie"), SESSION_COOKIE_NAME);
+	const sessionCookie = extractCookieValue(
+		c.req.header("Cookie"),
+		sessionCookieName(c.env.APP_BASE_URL?.trim() || c.req.url),
+	);
 	if (sessionCookie) {
 		const auth = await authenticateSession(db, sessionCookie);
 		if (auth) {
@@ -179,6 +191,12 @@ export const requireAuth = createMiddleware<AppBindings>(async (c, next) => {
 	}
 
 	return c.json({ error: "Missing Authorization: Bearer <token> header" }, 401);
+});
+
+export const requireAccount = createMiddleware<AppBindings>(async (c, next) => {
+	if (c.get("auth").tokenOrgId)
+		return c.json({ error: "An unscoped account credential is required" }, 403);
+	await next();
 });
 
 // Accepts either an organization ID (org_...) or slug (e.g. acme) and verifies membership + token scope.

@@ -1,3 +1,4 @@
+import { userLimits } from "./plans.ts";
 import type { RuntimeEnv } from "../types.ts";
 import type { DbClient } from "./db.ts";
 import { logEvent } from "./log.ts";
@@ -229,7 +230,7 @@ export async function pushToUserDevices(
 	userId: string,
 	payload: ApnsAlertPayload,
 ): Promise<PushDispatchSummary> {
-	const configured = isApnsConfigured(env);
+	const configured = isApnsConfigured(env) && (await userLimits(db, env, userId)).features.apnsPush;
 	const devicesRes = await db
 		.prepare(
 			`SELECT id, user_id, device_token, environment, bundle_id, device_name

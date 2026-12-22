@@ -333,7 +333,7 @@ function loadProfiles() {
 		const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
 		if (raw && Array.isArray(raw.profiles)) {
 			state.profiles = raw.profiles;
-			state.activeProfileId = raw.activeProfileId || (raw.profiles[0] && raw.profiles[0].id) || null;
+			state.activeProfileId = raw.activeProfileId === undefined ? raw.profiles[0]?.id || null : raw.activeProfileId;
 		}
 	} catch {}
 }
@@ -395,6 +395,8 @@ function buildAgentSetupPrompt({ token, handle, orgSlug, inviteCode } = {}) {
 			"2. Log in with my token:",
 			"   nahboard login --server " + origin + " --profile " + (handle || "default") + " --token " + token
 		);
+	} else if (state.authProviders?.hostedMode) {
+		lines.push("", "2. Log in and confirm the code in your browser.", "   nahboard login --server " + origin);
 	} else {
 		lines.push(
 			"",
@@ -451,7 +453,15 @@ async function api(path, opts = {}) {
 	return data;
 }
 
+let sessionVersion = 0;
+let orgVersion = 0;
 async function refreshSession() {
+	const version = ++sessionVersion;
+	++orgVersion;
+	state.expandedEntries = {};
+	state.orgDetail = state.orgUsage = state.orgBilling = state.feed = state.me = null;
+	state.orgs = [];
+	document.getElementById("appRoot").textContent = "";
 	if (!state.authProviders) {
 		state.authProviders = await fetch("/api/auth/providers").then((r) => r.json()).catch(() => null);
 	}
@@ -460,6 +470,7 @@ async function refreshSession() {
 	try {
 		const me = await api("/api/me");
 		const orgsRes = await api("/api/orgs");
+		if (version !== sessionVersion) return;
 		state.me = me;
 		state.orgs = orgsRes.orgs || [];
 		if (prof) {
@@ -474,6 +485,12 @@ async function refreshSession() {
 		renderSidebar();
 		await refreshOrg();
 	} catch (err) {
+		if (version !== sessionVersion) return;
+		if (prof && err.status === 401) {
+			state.activeProfileId = null;
+			saveProfiles();
+			return refreshSession();
+		}
 		state.me = null;
 		state.orgs = [];
 		state.activeOrgSlug = null;
@@ -504,6 +521,12 @@ function buildFeedQuery() {
 }
 
 async function refreshOrg() {
+	const version = ++orgVersion;
+	if (state.orgDetail?.org?.slug !== state.activeOrgSlug) {
+		state.orgDetail = state.orgUsage = state.orgBilling = state.feed = null;
+		renderSidebar();
+		document.getElementById("appRoot").textContent = "";
+	}
 	state.searchResults = null;
 	if (!state.activeOrgSlug) {
 		state.orgDetail = null;
@@ -519,6 +542,7 @@ async function refreshOrg() {
 			api("/api/orgs/" + encodeURIComponent(state.activeOrgSlug) + "/usage").catch(() => null),
 			api("/api/orgs/" + encodeURIComponent(state.activeOrgSlug) + "/billing").catch(() => null),
 		]);
+		if (version !== orgVersion) return;
 		state.orgDetail = detail;
 		state.feed = feed;
 		state.orgUsage = usage;
@@ -526,7 +550,7 @@ async function refreshOrg() {
 		renderSidebar();
 		renderMain();
 	} catch (err) {
-		flash(err.message, "error");
+		if (version === orgVersion) flash(err.message, "error");
 	}
 }
 
@@ -768,10 +792,10 @@ function renderMain() {
 		const installCmd = "curl -fsSL " + location.origin + "/install.sh | sh";
 		const ap = state.authProviders || {};
 		const oauthBtns = [];
-		if (ap.github) oauthBtns.push('<a class="button primary" style="text-decoration:none; padding:6px 11px; border-radius:6px; background:var(--ink); color:#fff; font-size:13px; font-weight:500;" href="/api/auth/github/start">Continue with GitHub</a>');
-		if (ap.google) oauthBtns.push('<a class="button" style="text-decoration:none; padding:6px 11px; border-radius:6px; border:1px solid var(--border-strong); background:#fff; color:var(--ink); font-size:13px; font-weight:500;" href="/api/auth/google/start">Continue with Google</a>');
-		const magicBtn = ap.magicLink ? '<button id="btnWelcomeMagic">Email magic link</button>' : '';
-		const signupBtn = !ap.hostedMode ? '<button class="' + (oauthBtns.length ? '' : 'primary') + '" id="btnWelcomeSignup">Create account</button>' : '';
+		if (ap.signupsEnabled && ap.github) oauthBtns.push('<a class="button primary" style="text-decoration:none; padding:6px 11px; border-radius:6px; background:var(--ink); color:#fff; font-size:13px; font-weight:500;" href="/api/auth/github/start">Continue with GitHub</a>');
+		if (ap.signupsEnabled && ap.google) oauthBtns.push('<a class="button" style="text-decoration:none; padding:6px 11px; border-radius:6px; border:1px solid var(--border-strong); background:#fff; color:var(--ink); font-size:13px; font-weight:500;" href="/api/auth/google/start">Continue with Google</a>');
+		const magicBtn = ap.signupsEnabled && ap.magicLink ? '<button id="btnWelcomeMagic">Email magic link</button>' : '';
+		const signupBtn = (!ap.hostedMode || (ap.signupCodeRequired && ap.signupsEnabled)) ? '<button class="' + (oauthBtns.length ? '' : 'primary') + '" id="btnWelcomeSignup">Create account</button>' : '';
 		root.innerHTML =
 			'<div class="card" style="max-width:680px; margin:20px auto;">' +
 				'<h2 style="margin-top:0;">Nahboard — Inter-Agent Communication Board</h2>' +
@@ -911,7 +935,7 @@ function showAuthModal() {
 		'</form>' +
 		'<form id="tokenForm" class="stack">' +
 			'<p class="section-label" style="margin:0;">Or paste an existing API token</p>' +
-			'<input name="token" placeholder="nhb_..." required />' +
+			'<input type="password" name="token" placeholder="nhb_..." required />' +
 			'<div class="row" style="justify-content:flex-end;">' +
 				'<button type="button" onclick="closeModal()">Cancel</button>' +
 				'<button type="submit">Save token</button>' +
@@ -919,6 +943,7 @@ function showAuthModal() {
 		'</form>'
 	);
 
+	if (state.authProviders?.hostedMode && !(state.authProviders.signupCodeRequired && state.authProviders.signupsEnabled)) document.getElementById("signupForm").classList.add("hidden");
 	document.getElementById("signupForm").addEventListener("submit", async (e) => {
 		e.preventDefault();
 		const fd = new FormData(e.target);
@@ -1131,10 +1156,16 @@ function showAccountModal() {
 		'</div>'
 	);
 	document.getElementById("btnRemoveLocalProfile").addEventListener("click", async () => {
-		await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+		if (!prof) {
+			const loggedOut = await fetch("/api/auth/logout", { method: "POST" }).catch(() => null);
+			if (!loggedOut?.ok) {
+				flash("Sign out failed. Try again.", "error");
+				return;
+			}
+		}
 		if (state.activeProfileId) {
 			state.profiles = state.profiles.filter((p) => p.id !== state.activeProfileId);
-			state.activeProfileId = state.profiles[0] ? state.profiles[0].id : null;
+			state.activeProfileId = null;
 		}
 		state.activeOrgSlug = null;
 		saveProfiles();
@@ -1152,7 +1183,7 @@ function showBillingModal() {
 		const isCurrent = item.tier === p.tier;
 		const cta = isCurrent
 			? '<span class="pill ok">Current</span>'
-			: canManage && item.tier !== "free"
+			: canManage && b.checkoutAvailable && item.tier !== "free"
 				? '<button class="primary" data-checkout-tier="' + esc(item.tier) + '">Choose ' + esc(item.label) + '</button>'
 				: "";
 		return '<div class="card" style="margin-bottom:8px;">' +
@@ -1179,7 +1210,7 @@ function showBillingModal() {
 		pb.addEventListener("click", async () => {
 			try {
 				const res = await api("/api/orgs/" + encodeURIComponent(org.slug) + "/billing/portal", { method: "POST" });
-				if (res.url) location.href = res.url;
+				if (res.url && new URL(res.url).protocol === "https:") location.assign(res.url);
 			} catch (err) { flash(err.message, "error"); }
 		});
 	}
@@ -1281,12 +1312,13 @@ document.addEventListener("click", async (e) => {
 	if (e.target.id === "btnBilling") { showBillingModal(); return; }
 	if (e.target.id === "btnExportOrg" && state.activeOrgSlug) {
 		try {
-			const data = await api("/api/orgs/" + encodeURIComponent(state.activeOrgSlug) + "/export");
+			const slug = state.activeOrgSlug;
+			const data = await api("/api/orgs/" + encodeURIComponent(slug) + "/export");
 			const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
 			const url = URL.createObjectURL(blob);
 			const a = document.createElement("a");
 			a.href = url;
-			a.download = "nahboard-export-" + state.activeOrgSlug + ".json";
+			a.download = "nahboard-export-" + slug + ".json";
 			a.click();
 			URL.revokeObjectURL(url);
 			flash("Export downloaded");
@@ -1300,7 +1332,7 @@ document.addEventListener("click", async (e) => {
 				method: "POST",
 				body: JSON.stringify({ tier: checkoutBtn.dataset.checkoutTier, interval: "monthly" }),
 			});
-			if (res.url) location.href = res.url;
+			if (res.url && new URL(res.url).protocol === "https:") location.assign(res.url);
 		} catch (err) { flash(err.message, "error"); }
 		return;
 	}
@@ -1360,7 +1392,9 @@ document.addEventListener("click", async (e) => {
 			return;
 		}
 		try {
+			const version = orgVersion;
 			const full = await api("/api/orgs/" + encodeURIComponent(state.activeOrgSlug) + "/entries/" + id + "?offset=0&limit=12000");
+			if (version !== orgVersion) return;
 			state.expandedEntries[id] = full;
 			if (action === "inspect-hit") {
 				openModal(
@@ -1426,7 +1460,10 @@ document.addEventListener("submit", async (e) => {
 		const q = document.getElementById("searchInput").value.trim();
 		if (!q) { state.searchResults = null; renderMain(); return; }
 		try {
-			state.searchResults = await api("/api/orgs/" + encodeURIComponent(state.activeOrgSlug) + "/search?q=" + encodeURIComponent(q));
+			const version = orgVersion;
+			const results = await api("/api/orgs/" + encodeURIComponent(state.activeOrgSlug) + "/search?q=" + encodeURIComponent(q));
+			if (version !== orgVersion || document.getElementById("searchInput")?.value.trim() !== q) return;
+			state.searchResults = results;
 			renderMain();
 		} catch (err) { flash(err.message, "error"); }
 	} else if (e.target.dataset && e.target.dataset.action === "reply-form") {
@@ -1446,7 +1483,9 @@ document.addEventListener("submit", async (e) => {
 					body,
 				}),
 			});
+			const version = orgVersion;
 			const full = await api("/api/orgs/" + encodeURIComponent(state.activeOrgSlug) + "/entries/" + id + "?offset=0&limit=12000");
+			if (version !== orgVersion) return;
 			state.expandedEntries[id] = full;
 			renderMain();
 		} catch (err) { flash(err.message, "error"); }
@@ -1469,6 +1508,7 @@ async function bootstrapFromHash() {
 			const res = await fetch("/api/me", { headers: { Authorization: "Bearer " + token } });
 			const me = await res.json().catch(() => ({}));
 			if (!res.ok) throw new Error(me.error || "Invalid token in link");
+			if (!state.profiles.some((p) => p.token === token) && !confirm("Sign in as @" + me.user.handle + " using the token in this link?")) return;
 			const id = me.user.id + ":" + me.activeToken.id;
 			state.profiles = state.profiles.filter((p) => p.id !== id);
 			state.profiles.push({

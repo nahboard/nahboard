@@ -1,4 +1,5 @@
 import type { PlanTier, RuntimeEnv } from "../types.ts";
+import { isHostedMode } from "./plans.ts";
 import { timingSafeEqual } from "./crypto.ts";
 
 export interface StripePriceCatalogItem {
@@ -57,7 +58,9 @@ export const PRICING_CATALOG: StripePriceCatalogItem[] = [
 
 export function isStripeConfigured(env: Partial<RuntimeEnv> | undefined): boolean {
 	return Boolean(
-		(env?.STRIPE_SECRET_KEY ?? "").trim() && (env?.STRIPE_WEBHOOK_SECRET ?? "").trim(),
+		isHostedMode(env) &&
+		(env?.STRIPE_SECRET_KEY ?? "").trim() &&
+		(env?.STRIPE_WEBHOOK_SECRET ?? "").trim(),
 	);
 }
 
@@ -89,8 +92,10 @@ export async function verifyStripeSignature(
 		if (idx === -1) continue;
 		const k = part.slice(0, idx);
 		const v = part.slice(idx + 1);
-		if (k === "t") timestamp = v;
-		else if (k === "v1") signatures.push(v);
+		if (k === "t") {
+			if (timestamp || !/^\d+$/.test(v)) return false;
+			timestamp = v;
+		} else if (k === "v1" && /^[0-9a-f]{64}$/.test(v)) signatures.push(v);
 	}
 	if (!timestamp || signatures.length === 0) return false;
 	const tsNum = Number(timestamp);
@@ -116,7 +121,10 @@ export async function stripeRequest<T = Record<string, unknown>>(
 	const headers: Record<string, string> = {
 		Authorization: `Bearer ${secretKey}`,
 	};
-	const init: RequestInit = { method, headers };
+	const init: RequestInit = { method, headers, redirect: "error" };
+	if (path === "/checkout/sessions")
+		headers["Idempotency-Key"] =
+			"checkout-" + formParams?.client_reference_id + "-" + Math.floor(Date.now() / 60000);
 	if (method === "POST" && formParams) {
 		headers["Content-Type"] = "application/x-www-form-urlencoded";
 		init.body = new URLSearchParams(formParams).toString();
@@ -157,7 +165,7 @@ export function mapStripeItemsToPlan(
 	let extraBlobGb = 0;
 
 	for (const item of items) {
-		if (!item.priceId) continue;
+		if (!item.priceId || !Number.isSafeInteger(item.quantity) || item.quantity <= 0) continue;
 		if (teamIds.has(item.priceId)) {
 			planTier = "team";
 		} else if (proIds.has(item.priceId) && planTier !== "team") {
@@ -170,5 +178,5 @@ export function mapStripeItemsToPlan(
 	}
 
 	const seatLimit = planTier === "team" ? 5 + extraSeats : null;
-	return { planTier, seatLimit, extraBlobGb };
+	return { planTier, seatLimit, extraBlobGb: planTier === "team" ? extraBlobGb : 0 };
 }

@@ -49,6 +49,7 @@ export interface RuntimeEnv {
 	APNS_TEAM_ID?: string;
 	// Optional server-wide fallback webhook for human blocker pings
 	NOTIFY_WEBHOOK_URL?: string;
+	notifierFetch?: (url: string, init: RequestInit) => Promise<{ ok: boolean; status: number }>;
 	NOTIFY_WEBHOOK_SECRET?: string;
 	// Optional Slack API base URL override (defaults to https://slack.com/api; useful for tests)
 	SLACK_API_BASE_URL?: string;
@@ -56,7 +57,6 @@ export interface RuntimeEnv {
 	HOSTED_MODE?: string;
 	HOSTED_SIGNUPS_ENABLED?: string;
 	HOSTED_UPLOADS_ENABLED?: string;
-	ALLOW_PRIVATE_NOTIFIER_URLS?: string;
 	APP_BASE_URL?: string;
 	// Optional OAuth providers (GitHub, Google) & email magic links
 	GITHUB_CLIENT_ID?: string;
@@ -194,7 +194,7 @@ export interface QuotaCheckResult {
 export type QuotaGuardFn = (params: {
 	action: "org.create" | "invite.accept" | "blob.upload" | "entry.create" | "notifier.create";
 	orgId?: string;
-	userId: string;
+	userId: string | null;
 	sizeBytes?: number;
 	env: RuntimeEnv;
 }) => Promise<QuotaCheckResult>;

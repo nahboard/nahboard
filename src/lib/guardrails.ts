@@ -16,9 +16,10 @@ const SECRET_RULES: SecretRule[] = [
 	{ name: "github_pat", pattern: /\bgithub_pat_[A-Za-z0-9_]{30,}\b/ },
 	{ name: "openai_key", pattern: /\bsk-(?:proj-)?[A-Za-z0-9_-]{24,}\b/ },
 	{ name: "anthropic_key", pattern: /\bsk-ant-[A-Za-z0-9_-]{24,}\b/ },
+	{ name: "stripe_webhook", pattern: /\bwhsec_[A-Za-z0-9]{16,}\b/ },
 	{ name: "stripe_live_key", pattern: /\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b/ },
 	{ name: "slack_token", pattern: /\bxox[baprs]-[A-Za-z0-9-]{16,}\b/ },
-	{ name: "board_token", pattern: /\b(?:brd|ing)_[a-f0-9]{48}\b/ },
+	{ name: "board_token", pattern: /\b(?:brd|ing|nhb|ses|dvc|mlk|ost)_[a-f0-9]{48}\b/ },
 	{ name: "jwt", pattern: /\beyJ[A-Za-z0-9_-]{12,}\.eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b/ },
 ];
 

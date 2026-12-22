@@ -1,9 +1,9 @@
 import type { AuthProviderKind, RuntimeEnv } from "../types.ts";
-import { SESSION_COOKIE_NAME } from "./auth.ts";
+import { sessionCookieName } from "./auth.ts";
 import { generateToken, newId, sha256Hex, slugify } from "./crypto.ts";
 import type { DbClient } from "./db.ts";
 import { logEvent } from "./log.ts";
-import { getOrgPlan, getOrgUsage, isReservedOrgSlug, recordAuditLog } from "./plans.ts";
+import { getOrgPlan, insertMember, isReservedOrgSlug, recordAuditLog } from "./plans.ts";
 
 export interface OAuthUserInput {
 	provider: AuthProviderKind;
@@ -62,7 +62,7 @@ export async function createWebSessionCookie(
 
 	const isHttps = requestUrl.startsWith("https://");
 	const parts = [
-		`${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+		`${sessionCookieName(requestUrl)}=${encodeURIComponent(rawToken)}`,
 		"Path=/",
 		"HttpOnly",
 		"SameSite=Lax",
@@ -75,7 +75,13 @@ export async function createWebSessionCookie(
 
 export function clearWebSessionCookie(requestUrl: string): string {
 	const isHttps = requestUrl.startsWith("https://");
-	const parts = [`${SESSION_COOKIE_NAME}=`, "Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=0"];
+	const parts = [
+		`${sessionCookieName(requestUrl)}=`,
+		"Path=/",
+		"HttpOnly",
+		"SameSite=Lax",
+		"Max-Age=0",
+	];
 	if (isHttps) parts.push("Secure");
 	return parts.join("; ");
 }
@@ -138,7 +144,7 @@ async function autoJoinMatchingOrgs(
 		}
 	}
 
-	const normalizedEmail = input.email.trim().toLowerCase();
+	const normalizedEmail = input.emailVerified ? input.email.trim().toLowerCase() : "";
 	if (input.emailVerified && normalizedEmail.includes("@")) {
 		const domain = normalizedEmail.split("@")[1] ?? "";
 		if (domain) {
@@ -168,16 +174,9 @@ async function autoJoinMatchingOrgs(
 			.first<{ role: string }>();
 		if (existing) continue;
 
-		const [plan, usage] = await Promise.all([getOrgPlan(db, env, org.id), getOrgUsage(db, org.id)]);
+		const plan = await getOrgPlan(db, env, org.id);
 		if (!plan.limits.features.githubOrgSync) continue;
-		if (plan.limits.maxHumans !== null && usage.memberCount >= plan.limits.maxHumans) continue;
-
-		await db
-			.prepare(
-				"INSERT OR IGNORE INTO org_members (org_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?)",
-			)
-			.bind(org.id, userId, now)
-			.run();
+		if (!(await insertMember(db, org.id, userId, now, plan.limits.maxHumans))) continue;
 		await recordAuditLog(db, {
 			orgId: org.id,
 			actorUserId: userId,
@@ -198,9 +197,9 @@ export async function provisionOAuthUser(
 	input: OAuthUserInput,
 ): Promise<ProvisionedUserResult> {
 	const now = new Date().toISOString();
-	const normalizedEmail = input.email.trim().toLowerCase();
+	const normalizedEmail = input.emailVerified ? input.email.trim().toLowerCase() : "";
 
-	let existingIdentity = await db
+	const existingIdentity = await db
 		.prepare(
 			"SELECT id, user_id FROM auth_identities WHERE provider = ? AND provider_user_id = ? LIMIT 1",
 		)
@@ -212,7 +211,7 @@ export async function provisionOAuthUser(
 
 	if (!userId && input.emailVerified && normalizedEmail) {
 		const byEmail = await db
-			.prepare("SELECT user_id FROM auth_identities WHERE LOWER(email) = ? LIMIT 1")
+			.prepare("SELECT user_id FROM auth_identities WHERE email = ? AND email_verified=1 LIMIT 1")
 			.bind(normalizedEmail)
 			.first<{ user_id: string }>();
 		if (byEmail) {
@@ -291,19 +290,26 @@ export async function provisionOAuthUser(
 		await db
 			.prepare(
 				`UPDATE auth_identities
-				SET email = ?, provider_username = ?, avatar_url = ?, updated_at = ?
+				SET email = ?, email_verified=?, provider_username = ?, avatar_url = ?, updated_at = ?
 				WHERE id = ?`,
 			)
-			.bind(normalizedEmail, input.username || "", input.avatarUrl || "", now, existingIdentity.id)
+			.bind(
+				normalizedEmail,
+				Number(input.emailVerified),
+				input.username || "",
+				input.avatarUrl || "",
+				now,
+				existingIdentity.id,
+			)
 			.run();
 	} else {
 		await db
 			.prepare(
 				`INSERT INTO auth_identities
-					(id, user_id, provider, provider_user_id, email, provider_username, avatar_url, account_created_at, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					(id, user_id, provider, provider_user_id, email, email_verified, provider_username, avatar_url, account_created_at, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(provider, provider_user_id) DO UPDATE SET
-					email = excluded.email,
+					email = excluded.email,email_verified=excluded.email_verified,
 					provider_username = excluded.provider_username,
 					avatar_url = excluded.avatar_url,
 					updated_at = excluded.updated_at`,
@@ -314,6 +320,7 @@ export async function provisionOAuthUser(
 				input.provider,
 				input.providerUserId,
 				normalizedEmail,
+				Number(input.emailVerified),
 				input.username || "",
 				input.avatarUrl || "",
 				input.accountCreatedAt ?? null,
@@ -346,53 +353,23 @@ export async function provisionOAuthUser(
 
 	return {
 		user: { id: userId, handle, displayName, isNew },
-		defaultOrgSlug: joinedOrgs[0] ?? defaultOrgRow?.slug ?? "",
+		defaultOrgSlug: defaultOrgRow?.slug ?? "",
 		joinedOrgs,
 	};
 }
 
 export async function approveDeviceCodeForUser(
 	db: DbClient,
-	params: { deviceCode: string; userId: string; defaultOrgSlug: string; clientName?: string },
-): Promise<{ ok: boolean; userCode?: string }> {
-	const row = await db
-		.prepare(
-			"SELECT device_code, user_code, client_name, status, expires_at FROM device_auth_codes WHERE device_code = ? LIMIT 1",
-		)
-		.bind(params.deviceCode)
-		.first<{
-			device_code: string;
-			user_code: string;
-			client_name: string;
-			status: string;
-			expires_at: string;
-		}>();
-
-	if (!row || row.status !== "pending") return { ok: false };
-	if (Date.parse(row.expires_at) <= Date.now()) return { ok: false };
-
+	params: { userCode: string; userId: string; defaultOrgSlug: string },
+): Promise<boolean> {
 	const now = new Date().toISOString();
-	const tokenId = newId("tok");
-	const rawToken = generateToken("nhb");
-	const tokenHash = await sha256Hex(rawToken);
-	const label = params.clientName || row.client_name || "nahboard-cli";
-
-	await db.batch([
-		db
-			.prepare(
-				"INSERT INTO api_tokens (id, user_id, org_id, label, token_hash, created_at) VALUES (?, ?, NULL, ?, ?, ?)",
-			)
-			.bind(tokenId, params.userId, label, tokenHash, now),
-		db
-			.prepare(
-				`UPDATE device_auth_codes
-				SET status = 'approved', user_id = ?, default_org_slug = ?, api_token_raw = ?, approved_at = ?
-				WHERE device_code = ? AND status = 'pending'`,
-			)
-			.bind(params.userId, params.defaultOrgSlug, rawToken, now, params.deviceCode),
-	]);
-
-	return { ok: true, userCode: row.user_code };
+	const changed = await db
+		.prepare(`UPDATE device_auth_codes
+        SET status = 'approved', user_id = ?, default_org_slug = ?, approved_at = ?
+        WHERE user_code = ? AND status = 'pending' AND expires_at > ?`)
+		.bind(params.userId, params.defaultOrgSlug, now, params.userCode, now)
+		.run();
+	return changed.meta.changes === 1;
 }
 
 export function getAuthProviderFlags(env: Partial<RuntimeEnv> | undefined) {
@@ -403,7 +380,9 @@ export function getAuthProviderFlags(env: Partial<RuntimeEnv> | undefined) {
 		google: Boolean(
 			(env?.GOOGLE_CLIENT_ID ?? "").trim() && (env?.GOOGLE_CLIENT_SECRET ?? "").trim(),
 		),
-		magicLink: Boolean((env?.RESEND_API_KEY ?? "").trim() || (env?.EMAIL_WEBHOOK_URL ?? "").trim()),
+		magicLink: Boolean(
+			env?.APP_BASE_URL?.trim() && (env.RESEND_API_KEY?.trim() || env.EMAIL_WEBHOOK_URL?.trim()),
+		),
 		deviceFlow: true,
 	};
 }
@@ -459,7 +438,7 @@ export async function sendMagicLinkEmail(
 		if (secret) {
 			headers["X-Nahboard-Signature"] = await signEmailWebhookHmac(secret, body);
 		}
-		const res = await fetch(webhookUrl, { method: "POST", headers, body });
+		const res = await fetch(webhookUrl, { method: "POST", headers, body, redirect: "error" });
 		return res.ok ? { sent: true } : { sent: false, reason: `Email webhook HTTP ${res.status}` };
 	}
 

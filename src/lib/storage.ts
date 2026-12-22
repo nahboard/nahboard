@@ -31,7 +31,12 @@ export interface BlobStore {
 	): Promise<BlobPutResult>;
 	get(key: string): Promise<StoredBlob | null>;
 	delete(key: string): Promise<boolean>;
-	presignPut?(key: string, contentType: string, expiresSec?: number): Promise<string>;
+	presignPut?(
+		key: string,
+		contentType: string,
+		expiresSec: number,
+		sizeBytes: number,
+	): Promise<string>;
 	presignGet?(key: string, expiresSec?: number): Promise<string>;
 }
 
@@ -208,6 +213,7 @@ export async function presignS3Url(params: {
 	config: S3Config;
 	key: string;
 	contentType?: string;
+	sizeBytes?: number;
 	expiresSec?: number;
 	now?: Date;
 }): Promise<string> {
@@ -221,6 +227,12 @@ export async function presignS3Url(params: {
 	const headersToSign: Record<string, string> = { host };
 	if (params.method === "PUT" && params.contentType) {
 		headersToSign["content-type"] = params.contentType;
+	}
+	if (params.method === "PUT") {
+		if (!Number.isSafeInteger(params.sizeBytes) || !params.sizeBytes || params.sizeBytes < 0)
+			throw new Error("Presigned uploads require a positive size");
+		headersToSign["content-length"] = String(params.sizeBytes);
+		headersToSign["if-none-match"] = "*";
 	}
 	const sortedHeaderKeys = Object.keys(headersToSign).sort();
 	const signedHeaders = sortedHeaderKeys.join(";");
@@ -322,11 +334,19 @@ export function createR2BlobStore(
 		async get(key) {
 			const obj = await bucket.get(key);
 			if (!obj) return null;
+			if (obj.body && typeof obj.size === "number")
+				return {
+					key,
+					body: new Uint8Array(),
+					stream: obj.body,
+					contentType: obj.httpMetadata?.contentType ?? "application/octet-stream",
+					sizeBytes: obj.size,
+				};
 			const buf = new Uint8Array(await obj.arrayBuffer());
 			return {
 				key,
 				body: buf,
-				stream: obj.body ?? null,
+
 				contentType: obj.httpMetadata?.contentType ?? "application/octet-stream",
 				sizeBytes: obj.size ?? buf.byteLength,
 			};
@@ -337,8 +357,15 @@ export function createR2BlobStore(
 		},
 		...(s3PresignConfig
 			? {
-					presignPut: (key: string, contentType: string, expiresSec = 300) =>
-						presignS3Url({ method: "PUT", config: s3PresignConfig, key, contentType, expiresSec }),
+					presignPut: (key: string, contentType: string, expiresSec: number, sizeBytes: number) =>
+						presignS3Url({
+							method: "PUT",
+							config: s3PresignConfig,
+							key,
+							contentType,
+							expiresSec,
+							sizeBytes,
+						}),
 					presignGet: (key: string, expiresSec = 300) =>
 						presignS3Url({ method: "GET", config: s3PresignConfig, key, expiresSec }),
 				}
@@ -366,6 +393,7 @@ export function createS3BlobStore(config: S3Config): BlobStore {
 			const res = await fetch(signed.url, {
 				method: "PUT",
 				headers: signed.headers,
+				redirect: "error",
 				body: toArrayBuffer(data),
 			});
 			if (!res.ok) {
@@ -384,12 +412,22 @@ export function createS3BlobStore(config: S3Config): BlobStore {
 			const res = await fetch(signed.url, {
 				method: "GET",
 				headers: signed.headers,
+				redirect: "error",
 			});
 			if (res.status === 404) return null;
 			if (!res.ok) {
 				const errText = (await res.text().catch(() => "")).slice(0, 240);
 				throw new Error(`S3 GET failed (${res.status}): ${errText}`);
 			}
+			const length = res.headers.get("Content-Length");
+			if (res.body && length && /^\d+$/.test(length) && !res.headers.has("Content-Encoding"))
+				return {
+					key,
+					body: new Uint8Array(),
+					stream: res.body,
+					contentType: res.headers.get("Content-Type") ?? "application/octet-stream",
+					sizeBytes: Number(length),
+				};
 			const body = new Uint8Array(await res.arrayBuffer());
 			return {
 				key,
@@ -408,6 +446,7 @@ export function createS3BlobStore(config: S3Config): BlobStore {
 			const res = await fetch(signed.url, {
 				method: "DELETE",
 				headers: signed.headers,
+				redirect: "error",
 			});
 			if (res.status === 404) return false;
 			if (!res.ok) {
@@ -416,8 +455,8 @@ export function createS3BlobStore(config: S3Config): BlobStore {
 			}
 			return true;
 		},
-		presignPut: (key: string, contentType: string, expiresSec = 300) =>
-			presignS3Url({ method: "PUT", config, key, contentType, expiresSec }),
+		presignPut: (key: string, contentType: string, expiresSec: number, sizeBytes: number) =>
+			presignS3Url({ method: "PUT", config, key, contentType, expiresSec, sizeBytes }),
 		presignGet: (key: string, expiresSec = 300) =>
 			presignS3Url({ method: "GET", config, key, expiresSec }),
 	};

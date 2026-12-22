@@ -1,3 +1,4 @@
+import { getOrgPlan } from "./plans.ts";
 import type { RuntimeEnv } from "../types.ts";
 import type { DbClient } from "./db.ts";
 import { logEvent } from "./log.ts";
@@ -259,6 +260,8 @@ export async function postPingToSlack(
 	env: Partial<RuntimeEnv> | undefined,
 	payload: SlackPingPayload,
 ): Promise<SlackDeliverySummary> {
+	if (!(await getOrgPlan(db, env, payload.orgId)).limits.features.slackBridge)
+		return { attempted: false, delivered: false };
 	const cfg = await loadOrgSlackApp(db, payload.orgId);
 	if (!cfg || !cfg.enabled) {
 		return { attempted: false, delivered: false };
@@ -330,6 +333,8 @@ export async function postPingReplyToSlack(
 		body: string;
 	},
 ): Promise<SlackDeliverySummary> {
+	if (!(await getOrgPlan(db, env, params.orgId)).limits.features.slackBridge)
+		return { attempted: false, delivered: false };
 	const [cfg, link] = await Promise.all([
 		loadOrgSlackApp(db, params.orgId),
 		db
@@ -382,6 +387,7 @@ export async function markSlackPingResolved(
 		ping?: SlackPingPayload;
 	},
 ): Promise<void> {
+	if (!(await getOrgPlan(db, env, params.orgId)).limits.features.slackBridge) return;
 	const [cfg, link] = await Promise.all([
 		loadOrgSlackApp(db, params.orgId),
 		db

@@ -21,8 +21,8 @@ export interface PlanLimits {
 	maxBlobFileBytes: number;
 	maxEntries: number | null;
 	maxTextBytes: number | null;
-	maxMessageBytes: number;
-	maxSnippetBytes: number;
+	maxMessageBytes: number | null;
+	maxSnippetBytes: number | null;
 	retentionDays: number | null;
 	minPollIntervalSec: number;
 	maxNotifiersPerUser: number | null;
@@ -105,10 +105,10 @@ export const PLAN_DEFINITIONS: Record<PlanTier, PlanLimits> = {
 		maxBlobFileBytes: 25 * MiB,
 		maxEntries: null,
 		maxTextBytes: null,
-		maxMessageBytes: 5 * MiB,
-		maxSnippetBytes: 5 * MiB,
+		maxMessageBytes: null,
+		maxSnippetBytes: null,
 		retentionDays: null,
-		minPollIntervalSec: 5,
+		minPollIntervalSec: 0,
 		maxNotifiersPerUser: null,
 		maxOwnedFreeOrgs: null,
 		features: {
@@ -284,6 +284,56 @@ export async function getOrgPlan(
 	};
 }
 
+// BLOB length counts UTF-8 bytes, including text after an embedded NUL.
+const textBytesSql =
+	"length(CAST(title AS BLOB))+length(CAST(body AS BLOB))+length(CAST(attachments_text AS BLOB))+length(CAST(metadata_json AS BLOB))";
+
+export function entryQuota(limits: PlanLimits, orgId: string, fields: string[]) {
+	const sizeBytes = fields.reduce((sum, field) => sum + new TextEncoder().encode(field).length, 0);
+	if (limits.maxEntries === null && limits.maxTextBytes === null)
+		return { where: "", binds: [], sizeBytes };
+	return {
+		where: ` WHERE (SELECT (? IS NULL OR COUNT(*) < ?) AND (? IS NULL OR COALESCE(SUM(${textBytesSql}),0)+? <= ?)
+            FROM entries WHERE org_id=? AND status!='deleted')`,
+		binds: [
+			limits.maxEntries,
+			limits.maxEntries,
+			limits.maxTextBytes,
+			sizeBytes,
+			limits.maxTextBytes,
+			orgId,
+		],
+		sizeBytes,
+	};
+}
+
+export function retentionCutoff(limits: PlanLimits) {
+	return limits.retentionDays === null
+		? ""
+		: new Date(Date.now() - limits.retentionDays * 86400000).toISOString();
+}
+
+export const ownedFreeSql = `SELECT COUNT(*) FROM org_members m LEFT JOIN org_subscriptions s ON s.org_id=m.org_id
+    WHERE m.user_id=? AND m.role='owner' AND (s.plan_tier IS NULL OR s.plan_tier='free' OR s.status NOT IN ('active','trialing'))`;
+
+export async function insertMember(
+	db: DbClient,
+	orgId: string,
+	userId: string,
+	now: string,
+	limit: number | null,
+	inviteCode?: string,
+) {
+	const result = await db
+		.prepare(`INSERT OR IGNORE INTO org_members (org_id,user_id,role,joined_at)
+        SELECT ?,?,'member',? WHERE (? IS NULL OR (SELECT COUNT(*) FROM org_members WHERE org_id=?) < ?)
+        AND NOT EXISTS (SELECT 1 FROM org_departures d WHERE d.org_id=? AND d.user_id=? AND NOT EXISTS
+            (SELECT 1 FROM org_invites i WHERE i.code=? AND i.org_id=d.org_id AND i.created_at>d.removed_at))`)
+		.bind(orgId, userId, now, limit, orgId, limit, orgId, userId, inviteCode ?? null)
+		.run();
+	return result.meta.changes === 1;
+}
+
 export async function getOrgUsage(db: DbClient, orgId: string): Promise<OrgUsageSnapshot> {
 	const [memberRow, blobRow, entryRow] = await Promise.all([
 		db
@@ -298,7 +348,7 @@ export async function getOrgUsage(db: DbClient, orgId: string): Promise<OrgUsage
 			.first<{ cnt: number; total_bytes: number }>(),
 		db
 			.prepare(
-				"SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(title) + LENGTH(body)), 0) AS total_bytes FROM entries WHERE org_id = ? AND status != 'deleted'",
+				`SELECT COUNT(*) AS cnt, COALESCE(SUM(${textBytesSql}), 0) AS total_bytes FROM entries WHERE org_id = ? AND status != 'deleted'`,
 			)
 			.bind(orgId)
 			.first<{ cnt: number; total_bytes: number }>(),
@@ -313,65 +363,19 @@ export async function getOrgUsage(db: DbClient, orgId: string): Promise<OrgUsage
 	};
 }
 
-export async function getUserEffectivePollInterval(
+export async function userLimits(
 	db: DbClient,
 	env: Partial<RuntimeEnv> | undefined,
 	userId: string,
-): Promise<number> {
-	if (!isHostedMode(env)) {
-		return PLAN_DEFINITIONS.self_hosted.minPollIntervalSec;
-	}
-
-	const rows = await db
-		.prepare(
-			`SELECT s.plan_tier, s.status
-			FROM org_members om
-			LEFT JOIN org_subscriptions s ON s.org_id = om.org_id
-			WHERE om.user_id = ?`,
-		)
+): Promise<PlanLimits> {
+	if (!isHostedMode(env)) return PLAN_DEFINITIONS.self_hosted;
+	const best = await db
+		.prepare(`SELECT s.plan_tier FROM org_members m JOIN org_subscriptions s ON s.org_id=m.org_id
+        WHERE m.user_id=? AND s.status IN ('active','trialing')
+        ORDER BY CASE s.plan_tier WHEN 'enterprise' THEN 3 WHEN 'team' THEN 2 WHEN 'pro' THEN 1 ELSE 0 END DESC LIMIT 1`)
 		.bind(userId)
-		.all<{ plan_tier: string | null; status: string | null }>();
-
-	let best = PLAN_DEFINITIONS.free.minPollIntervalSec;
-	for (const row of rows.results ?? []) {
-		const isActive = row.status === "active" || row.status === "trialing";
-		if (!isActive) continue;
-		if (row.plan_tier === "team" || row.plan_tier === "enterprise") {
-			best = Math.min(best, PLAN_DEFINITIONS.team.minPollIntervalSec);
-		} else if (row.plan_tier === "pro") {
-			best = Math.min(best, PLAN_DEFINITIONS.pro.minPollIntervalSec);
-		}
-	}
-	return best;
-}
-
-export async function userHasFeatureInAnyOrg(
-	db: DbClient,
-	env: Partial<RuntimeEnv> | undefined,
-	userId: string,
-	feature: keyof PlanFeatures,
-): Promise<boolean> {
-	if (!isHostedMode(env)) return true;
-
-	const rows = await db
-		.prepare(
-			`SELECT s.plan_tier, s.status
-			FROM org_members om
-			LEFT JOIN org_subscriptions s ON s.org_id = om.org_id
-			WHERE om.user_id = ?`,
-		)
-		.bind(userId)
-		.all<{ plan_tier: string | null; status: string | null }>();
-
-	for (const row of rows.results ?? []) {
-		const isActive = row.status === "active" || row.status === "trialing";
-		if (!isActive || !row.plan_tier) continue;
-		const tier = row.plan_tier as PlanTier;
-		if (PLAN_DEFINITIONS[tier]?.features[feature]) {
-			return true;
-		}
-	}
-	return false;
+		.first<{ plan_tier: PlanTier }>();
+	return PLAN_DEFINITIONS[best?.plan_tier ?? "free"];
 }
 
 export async function recordAuditLog(

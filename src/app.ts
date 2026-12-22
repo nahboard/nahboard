@@ -16,8 +16,9 @@ import { renderAppHtml } from "./features/ui/page.ts";
 import { workspaceRoutes } from "./features/workspaces/routes.ts";
 import type { DbClient } from "./lib/db.ts";
 import { logEvent } from "./lib/log.ts";
+import { extractCookieValue, sessionCookieName } from "./lib/auth.ts";
 import { getAuthProviderFlags } from "./lib/oauth.ts";
-import { isHostedMode } from "./lib/plans.ts";
+import { isHostedMode, isHostedUploadsEnabled } from "./lib/plans.ts";
 import { resolveBlobStore, type BlobStore } from "./lib/storage.ts";
 
 export interface CreateAppOptions {
@@ -62,6 +63,7 @@ function applyCorsHeaders(
 	setHeader("Access-Control-Allow-Origin", origin);
 	setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
 	setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, X-File-Name");
+	setHeader("Access-Control-Expose-Headers", "X-Poll-Interval, Retry-After");
 	setHeader("Vary", "Origin");
 }
 
@@ -70,10 +72,10 @@ export function createApp(options: CreateAppOptions = {}) {
 
 	app.use("*", async (c, next) => {
 		// Merge injected Node/test env with per-request Workers env bindings.
-		if (options.env) {
+		if (options.env || !c.env) {
 			const targetEnv = (c.env ??
 				((c as unknown as { env: Partial<RuntimeEnv> }).env = {})) as Partial<RuntimeEnv>;
-			for (const [k, v] of Object.entries(options.env)) {
+			for (const [k, v] of Object.entries(options.env ?? {})) {
 				if (targetEnv[k as keyof RuntimeEnv] === undefined && v !== undefined) {
 					(targetEnv as Record<string, unknown>)[k] = v;
 				}
@@ -87,7 +89,7 @@ export function createApp(options: CreateAppOptions = {}) {
 		if (options.resolveOrgDb) {
 			c.set("resolveOrgDb", options.resolveOrgDb);
 		}
-		if (options.quotaGuard) {
+		if (isHostedMode(c.env) && options.quotaGuard) {
 			c.set("quotaGuard", options.quotaGuard);
 		}
 		const blobStore = resolveBlobStore((c.env ?? {}) as RuntimeEnv, options.blobStore);
@@ -102,6 +104,21 @@ export function createApp(options: CreateAppOptions = {}) {
 			c.header("X-Request-Id", requestId);
 			return c.body(null, 204);
 		}
+		c.header("Referrer-Policy", "no-referrer");
+		c.header("X-Frame-Options", "DENY");
+		c.header("X-Content-Type-Options", "nosniff");
+		c.header("Cache-Control", "no-store");
+		const origin = new URL(c.env.APP_BASE_URL?.trim() || c.req.url).origin;
+		if (
+			!["GET", "HEAD", "OPTIONS"].includes(c.req.method) &&
+			extractCookieValue(c.req.header("Cookie"), sessionCookieName(origin)) &&
+			(!c.req.header("Authorization") ||
+				c.req.path === "/device/approve" ||
+				c.req.path === "/api/auth/logout") &&
+			c.req.header("Origin") !== origin
+		) {
+			return c.json({ error: "Same-origin request required" }, 403);
+		}
 		const start = Date.now();
 		await next();
 		if (c.req.path.startsWith("/api/")) {
@@ -112,7 +129,7 @@ export function createApp(options: CreateAppOptions = {}) {
 			logEvent("info", "http.request", {
 				requestId,
 				method: c.req.method,
-				path: c.req.path,
+				path: c.req.path.replace(/(\/invites\/|\/join\/|\/push\/devices\/)[^/]+/g, "$1[redacted]"),
 				status: c.res.status,
 				durationMs: Date.now() - start,
 			});
@@ -122,8 +139,8 @@ export function createApp(options: CreateAppOptions = {}) {
 	app.onError((err, c) => {
 		logEvent("error", "http.unhandled_error", {
 			requestId: c.get("requestId"),
-			path: c.req.path,
-			message: err.message,
+			path: c.req.path.replace(/(\/invites\/|\/join\/|\/push\/devices\/)[^/]+/g, "$1[redacted]"),
+			message: isHostedMode(c.env) ? err.name : err.message,
 		});
 		return c.json({ error: "Internal server error", requestId: c.get("requestId") }, 500);
 	});
@@ -139,7 +156,8 @@ export function createApp(options: CreateAppOptions = {}) {
 			signupCodeRequired: Boolean((mergedEnv.SIGNUP_CODE ?? "").trim()),
 			storage: {
 				driver: store.driver,
-				uploadsEnabled: store.enabled,
+				uploadsEnabled:
+					store.enabled && (!isHostedMode(mergedEnv) || isHostedUploadsEnabled(mergedEnv)),
 				presignEnabled: Boolean(store.supportsPresign),
 				maxBytes: store.maxBytes,
 			},

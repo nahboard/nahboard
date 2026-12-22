@@ -1,3 +1,4 @@
+import { userLimits } from "./plans.ts";
 import type { NotifierKind, RuntimeEnv } from "../types.ts";
 import type { DbClient } from "./db.ts";
 import { logEvent } from "./log.ts";
@@ -52,30 +53,39 @@ export function isValidNotifierUrl(raw: string): boolean {
 	}
 }
 
-function isPrivateIpv4(hostname: string): boolean {
-	const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
-	if (!match) return false;
-	const [a, b] = [Number(match[1]), Number(match[2])];
-	if (a === 0 || a === 10 || a === 127) return true;
-	if (a === 169 && b === 254) return true;
-	if (a === 172 && b >= 16 && b <= 31) return true;
-	if (a === 192 && b === 168) return true;
-	if (a === 100 && b >= 64 && b <= 127) return true;
-	return false;
-}
-
-function isPrivateHost(hostname: string): boolean {
-	const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-	if (!host) return true;
-	if (host === "localhost" || host.endsWith(".localhost")) return true;
-	if (host.endsWith(".local") || host.endsWith(".internal")) return true;
-	if (isPrivateIpv4(host)) return true;
-	if (host === "::1" || host === "::" || host === "0:0:0:0:0:0:0:1") return true;
-	if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80:")) return true;
-	if (host.startsWith("::ffff:")) {
-		return isPrivateIpv4(host.slice(7));
+// URL parsing canonicalizes integer, octal, hex, abbreviated and mapped addresses.
+export function isPrivateHost(hostname: string): boolean {
+	const host = hostname
+		.toLowerCase()
+		.replace(/^\[|\]$/g, "")
+		.replace(/\.+$/, "");
+	if (host.includes(":")) {
+		// Accept only global unicast. Exclude transition/tunnel and special-purpose ranges.
+		return (
+			!/^[23][0-9a-f]{3}:/.test(host) ||
+			/^(?:2002:|2001:(?:[0-9a-f]{1,2}|1[0-9a-f]{2}|db8):)/.test(host)
+		);
 	}
-	return false;
+	if (
+		!host.includes(".") ||
+		/\.(localhost|local|internal|home|lan|arpa|localhost\.localdomain)$/.test(host)
+	)
+		return true;
+	if (!/^(?:\d+\.){3}\d+$/.test(host)) return false;
+	const [a, b, c] = host.split(".").map(Number);
+	return (
+		a === 0 ||
+		a === 10 ||
+		a === 127 ||
+		a >= 224 ||
+		(a === 169 && b === 254) ||
+		(a === 172 && b >= 16 && b <= 31) ||
+		(a === 192 && (b === 168 || (b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99))) ||
+		(a === 100 && b >= 64 && b <= 127) ||
+		(a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+		(a === 203 && b === 0 && c === 113) ||
+		host === "168.63.129.16"
+	);
 }
 
 // Enforces HTTPS + blocks loopback/RFC1918/metadata targets in hosted mode to prevent SSRF.
@@ -100,7 +110,7 @@ export function isSafeNotifierUrl(
 	if (parsed.protocol !== "https:") {
 		return { ok: false, reason: "targetUrl must use https:// in hosted mode" };
 	}
-	if (isPrivateHost(parsed.hostname)) {
+	if (parsed.username || parsed.password || isPrivateHost(parsed.hostname)) {
 		return {
 			ok: false,
 			reason: "targetUrl cannot point to localhost, private networks, or link-local addresses",
@@ -111,8 +121,7 @@ export function isSafeNotifierUrl(
 
 export function shouldAllowPrivateNotifierUrls(env: Partial<RuntimeEnv> | undefined): boolean {
 	const hosted = (env?.HOSTED_MODE ?? "").trim().toLowerCase() === "true";
-	if (!hosted) return true;
-	return (env?.ALLOW_PRIVATE_NOTIFIER_URLS ?? "").trim().toLowerCase() === "true";
+	return !hosted;
 }
 
 async function signWebhookHmac(secret: string, body: string): Promise<string> {
@@ -210,14 +219,15 @@ export async function dispatchUserNotifiers(
 	payload: NotifierAlertPayload,
 ): Promise<NotifierDispatchSummary> {
 	const allowPrivate = shouldAllowPrivateNotifierUrls(env);
+	const maxNotifiers = (await userLimits(db, env, userId)).maxNotifiersPerUser;
 	const rows = await db
 		.prepare(
 			`SELECT id, user_id, kind, label, target_url, secret, enabled, created_at, updated_at
 			FROM user_notifiers
 			WHERE user_id = ? AND enabled = 1
-			ORDER BY created_at ASC`,
+			ORDER BY created_at ASC LIMIT ?`,
 		)
-		.bind(userId)
+		.bind(userId, maxNotifiers ?? -1)
 		.all<UserNotifierRow>();
 
 	const targets: Array<{
@@ -265,7 +275,10 @@ export async function dispatchUserNotifiers(
 
 			try {
 				const req = await formatNotifierRequest(target, payload);
-				const res = await fetch(req.url, {
+				const send = (!allowPrivate && env.notifierFetch) || fetch;
+				const res = await send(req.url, {
+					redirect: allowPrivate ? "follow" : "error",
+					signal: AbortSignal.timeout(10000),
 					method: "POST",
 					headers: req.headers,
 					body: req.body,
@@ -286,8 +299,8 @@ export async function dispatchUserNotifiers(
 					status: res.status,
 					...(ok ? {} : { reason: `HTTP ${res.status}` }),
 				};
-			} catch (err) {
-				const reason = err instanceof Error ? err.message : String(err);
+			} catch {
+				const reason = "Notifier delivery failed";
 				logEvent("error", "notifier.delivery_exception", {
 					userId,
 					notifierId: target.id,

@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import type { AppBindings } from "../../types.ts";
-import { requireAuth, resolveOrgAccess } from "../../lib/auth.ts";
+import { requireAccount, requireAuth, resolveOrgAccess } from "../../lib/auth.ts";
 import { generateToken, newId, sha256Hex, slugify, timingSafeEqual } from "../../lib/crypto.ts";
 import { logEvent } from "../../lib/log.ts";
 import { isHostedMode, isHostedSignupsEnabled } from "../../lib/plans.ts";
@@ -97,10 +97,10 @@ accountRoutes.get("/api/me", requireAuth, async (c) => {
 		.prepare(
 			`SELECT id, org_id, label, created_at
 		FROM api_tokens
-		WHERE user_id = ? AND revoked_at IS NULL
+		WHERE user_id = ? AND revoked_at IS NULL AND (? IS NULL OR org_id = ?)
 		ORDER BY created_at DESC`,
 		)
-		.bind(auth.userId)
+		.bind(auth.userId, auth.tokenOrgId, auth.tokenOrgId)
 		.all<{
 			id: string;
 			org_id: string | null;
@@ -183,7 +183,7 @@ accountRoutes.post("/api/tokens", requireAuth, async (c) => {
 	);
 });
 
-accountRoutes.delete("/api/tokens/:tokenId", requireAuth, async (c) => {
+accountRoutes.delete("/api/tokens/:tokenId", requireAuth, requireAccount, async (c) => {
 	const auth = c.get("auth");
 	const tokenId = c.req.param("tokenId");
 	const now = new Date().toISOString();

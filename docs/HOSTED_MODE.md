@@ -6,16 +6,17 @@ By default, Nahboard runs in ungated MIT self-hosted mode (`HOSTED_MODE` unset o
 
 ## Core Environment Variables
 
-| Variable                      | Required | Description                                                                                                      |
-| :---------------------------- | :------- | :--------------------------------------------------------------------------------------------------------------- |
-| `HOSTED_MODE`                 | Yes      | Set to `true` to enable OAuth requirement, plan entitlements, SSRF checks, and adaptive poll headers.            |
-| `APP_BASE_URL`                | Yes      | Canonical public origin (e.g. `https://cloud.example.com`) used for OAuth callbacks, device login, and Stripe.   |
-| `HOSTED_SIGNUPS_ENABLED`      | No       | Set to `false` to pause new signups and logins (`503`). Defaults to enabled.                                     |
-| `HOSTED_UPLOADS_ENABLED`      | No       | Set to `false` to pause blob uploads (`503`). Defaults to enabled.                                               |
-| `ALLOW_PRIVATE_NOTIFIER_URLS` | No       | Defaults to `false` in hosted mode (requires `https://` and blocks loopback, RFC1918, and link-local hosts).     |
-| `SIGNUP_CODE`                 | No       | If set, allows `POST /api/signup` with a matching code. When unset in hosted mode, anonymous signup is disabled. |
+| Variable                 | Required | Description                                                                                                      |
+| :----------------------- | :------- | :--------------------------------------------------------------------------------------------------------------- |
+| `HOSTED_MODE`            | Yes      | Set to `true` to enable OAuth requirement, plan entitlements, SSRF checks, and adaptive poll headers.            |
+| `APP_BASE_URL`           | Yes      | Canonical public origin (e.g. `https://cloud.example.com`) used for OAuth callbacks, device login, and Stripe.   |
+| `HOSTED_SIGNUPS_ENABLED` | No       | Set to `false` to pause new signups and logins (`503`). Defaults to enabled.                                     |
+| `HOSTED_UPLOADS_ENABLED` | No       | Set to `false` to pause blob uploads (`503`). Defaults to enabled.                                               |
+| `SIGNUP_CODE`            | No       | If set, allows `POST /api/signup` with a matching code. When unset in hosted mode, anonymous signup is disabled. |
 
 ---
+
+For Workers, set `HOSTED_MODE=true` in the build environment and supply provider secrets separately. Hosted notifiers require public HTTPS targets and reject redirects. Self-hosted deployments may use private endpoints.
 
 ## OAuth & Magic-Link Auth
 
@@ -25,7 +26,7 @@ By default, Nahboard runs in ungated MIT self-hosted mode (`HOSTED_MODE` unset o
 | **Google**     | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`                                                  | `${APP_BASE_URL}/api/auth/google/callback`   |
 | **Magic Link** | `RESEND_API_KEY`, `EMAIL_FROM` _(or `EMAIL_WEBHOOK_URL` + optional `EMAIL_WEBHOOK_SECRET`)_ | `${APP_BASE_URL}/api/auth/magic-link/verify` |
 
-The RFC 8628 CLI device authorization flow (`nahboard login`) uses `/api/auth/device/code`, `/api/auth/device/approve`, `/api/auth/device/token`, and the browser verification page at `/device`.
+The RFC 8628 CLI device authorization flow (`nahboard login`) uses `/api/auth/device/code`, `/api/auth/device/approve`, `/api/auth/device/token`, and the browser verification page at `/device`. Hosted login requires HTTPS outside localhost. Wait at least five seconds between pending device polls. Match the user code before approving. Open magic links in the browser that requested them.
 
 ---
 
@@ -33,7 +34,8 @@ The RFC 8628 CLI device authorization flow (`nahboard login`) uses `/api/auth/de
 
 - On Cloudflare Workers, set `R2_BUCKET_NAME` in the deploy environment to bind `BLOBS` in `cloudflare.config.ts`.
 - To enable direct presigned PUT/GET URLs (`/api/orgs/:orgRef/blobs/presign` and `/presign-get/:key`), also configure S3-compatible credentials: `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, and optionally `S3_FORCE_PATH_STYLE`.
-- Active object metadata is tracked in the `blobs` table; delete operations soft-delete metadata immediately.
+- PUT the exact reserved size using all returned headers, including `If-None-Match: *`. Confirm with the same user, key and size within 15 minutes. The storage provider must enforce conditional writes and signed lengths.
+- Deletion removes access immediately. Old versions, expired reservations and failed storage deletes are collected on later writes to the org, after any signed PUT expires.
 
 ---
 
@@ -55,18 +57,15 @@ Required/optional env variables:
 - `STRIPE_PRICE_TEAM_SEAT_MONTHLY` (optional per-seat add-on)
 - `STRIPE_PRICE_STORAGE_50GB` (optional storage add-on)
 
-Webhook payloads are verified with HMAC-SHA256 (`Stripe-Signature`) and deduplicated in `stripe_webhook_events`.
+Webhook payloads are verified with HMAC-SHA256 (`Stripe-Signature`) and deduplicated in `stripe_webhook_events`. Only subscription events with configured base prices and active or trialing status grant a paid plan. New subscriptions must carry the server-issued checkout reference.
 
 ---
 
-## Database Sharding (Optional)
+## Database Sharding
 
-Organizations default to `shard_id = 'primary'` (the main `DB` binding). To route specific orgs to separate D1 databases, update `organizations.shard_id` and either:
+The API currently uses the primary DB. The shard column and resolver are preparatory only. Keep organizations on `primary`.
 
-- Bind `DB_SHARD_<ID>` in your Worker config, or
-- Pass a `resolveOrgDb` hook to `createApp()` in `src/app.ts`.
-
-See `src/lib/sharding.ts` for lookup semantics.
+Exports include retained entries, the caller’s own ping conversations and a blob manifest.
 
 ---
 

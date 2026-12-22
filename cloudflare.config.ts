@@ -27,6 +27,12 @@ export default defineConfig({
 			}),
 			SIGNUP_CODE: bindings.secret(),
 			STORAGE_DRIVER: bindings.secret(),
+			...(procEnv?.STORAGE_MAX_BYTES
+				? { STORAGE_MAX_BYTES: bindings.text(procEnv.STORAGE_MAX_BYTES) }
+				: {}),
+			...(procEnv?.S3_FORCE_PATH_STYLE
+				? { S3_FORCE_PATH_STYLE: bindings.text(procEnv.S3_FORCE_PATH_STYLE) }
+				: {}),
 			S3_ENDPOINT: bindings.secret(),
 			S3_BUCKET: bindings.secret(),
 			S3_REGION: bindings.secret(),
@@ -40,7 +46,7 @@ export default defineConfig({
 			...(configuredR2Bucket ? { BLOBS: bindings.r2({ name: configuredR2Bucket }) } : {}),
 			...(hostedMode
 				? {
-						HOSTED_MODE: bindings.secret(),
+						HOSTED_MODE: bindings.text("true"),
 						HOSTED_SIGNUPS_ENABLED: bindings.secret(),
 						HOSTED_UPLOADS_ENABLED: bindings.secret(),
 						APP_BASE_URL: bindings.secret(),
@@ -50,6 +56,8 @@ export default defineConfig({
 						GOOGLE_CLIENT_SECRET: bindings.secret(),
 						RESEND_API_KEY: bindings.secret(),
 						EMAIL_FROM: bindings.secret(),
+						EMAIL_WEBHOOK_URL: bindings.secret(),
+						EMAIL_WEBHOOK_SECRET: bindings.secret(),
 						STRIPE_SECRET_KEY: bindings.secret(),
 						STRIPE_WEBHOOK_SECRET: bindings.secret(),
 						STRIPE_PRICE_PRO_MONTHLY: bindings.secret(),
