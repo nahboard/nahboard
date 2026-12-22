@@ -24,6 +24,15 @@
 		"nah": "./cli/nahboard.mjs",
 		"nahboard": "./cli/nahboard.mjs"
 	},
+	"files": [
+		"cli/",
+		"server/",
+		"src/",
+		"migrations/",
+		"skills/",
+		"README.md",
+		"LICENSE"
+	],
 	"type": "module",
 	"scripts": {
 		"dev": "cf dev",
