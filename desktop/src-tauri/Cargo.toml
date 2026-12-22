@@ -1,0 +1,28 @@
+[package]
+name = "nahboard-desktop"
+version = "0.1.0"
+description = "Nahboard macOS desktop client with native APNs and optional signed auto-updates"
+authors = ["Nahboard Contributors"]
+edition = "2021"
+
+[lib]
+name = "boards_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-notification = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Rust 1.95 + Xcode 27 ld can strip proc-macro metadata from release dylibs unless strip = "none".
+[profile.release]
+strip = "none"

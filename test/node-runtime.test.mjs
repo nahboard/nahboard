@@ -1,0 +1,271 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { createNodeServer } from "../server/node.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "..");
+const cliPath = path.join(repoRoot, "cli", "nahboard.mjs");
+
+function runCli(args, { cwd, env } = {}) {
+	return new Promise((resolve) => {
+		const child = spawn(process.execPath, [cliPath, ...args], {
+			cwd: cwd || repoRoot,
+			env: { ...process.env, ...env },
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (d) => {
+			stdout += d.toString();
+		});
+		child.stderr.on("data", (d) => {
+			stderr += d.toString();
+		});
+		child.on("close", (code) => {
+			resolve({ code: code ?? 1, stdout, stderr });
+		});
+	});
+}
+
+describe("Nahboard standalone Node + SQLite server, local blobs, notifiers, and CLI", () => {
+	let tmpDir;
+	let serverInstance;
+	let baseUrl;
+	let webhookServer;
+	let webhookUrl;
+	const receivedWebhooks = [];
+
+	before(async () => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nahboard-node-test-"));
+
+		// Start local receiver for webhook/Slack/Discord/ntfy delivery verification.
+		webhookServer = http.createServer(async (req, res) => {
+			const chunks = [];
+			for await (const c of req) chunks.push(c);
+			const rawBody = Buffer.concat(chunks).toString("utf8");
+			receivedWebhooks.push({
+				path: req.url,
+				headers: req.headers,
+				body: rawBody,
+			});
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ ok: true }));
+		});
+		await new Promise((resolve) => webhookServer.listen(0, "127.0.0.1", resolve));
+		const whAddr = webhookServer.address();
+		webhookUrl = `http://127.0.0.1:${whAddr.port}`;
+
+		serverInstance = createNodeServer({
+			dbPath: path.join(tmpDir, "nahboard.sqlite"),
+			env: {
+				SIGNUP_CODE: "",
+				STORAGE_DRIVER: "local",
+				STORAGE_LOCAL_DIR: path.join(tmpDir, "blobs"),
+			},
+		});
+		await new Promise((resolve) => serverInstance.server.listen(0, "127.0.0.1", resolve));
+		const addr = serverInstance.server.address();
+		baseUrl = `http://127.0.0.1:${addr.port}`;
+	});
+
+	after(async () => {
+		if (serverInstance) await serverInstance.close();
+		if (webhookServer) {
+			webhookServer.closeAllConnections?.();
+			await new Promise((resolve) => webhookServer.close(resolve));
+		}
+		if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+	});
+
+	it("auto-applies all migrations, runs FTS5 search, local blob storage, webhook HMAC pings, and CLI commands", async () => {
+		assert.ok(serverInstance.appliedMigrations.length >= 8);
+
+		const configDir = path.join(tmpDir, "cli-config");
+		const projectDir = path.join(tmpDir, "repo-alpha");
+		const localStorageDir = path.join(tmpDir, "shared-sync");
+		fs.mkdirSync(projectDir, { recursive: true });
+		fs.mkdirSync(localStorageDir, { recursive: true });
+		const cliEnv = { NAHBOARD_CONFIG_DIR: configDir };
+
+		// 1. CLI doctor checks server health & local storage capabilities.
+		const doctor = await runCli(["doctor", "--server", baseUrl, "--json"], {
+			cwd: projectDir,
+			env: cliEnv,
+		});
+		assert.equal(doctor.code, 0, doctor.stderr);
+		const doctorData = JSON.parse(doctor.stdout);
+		assert.equal(doctorData.reachable, true);
+		assert.equal(doctorData.storage.serverDriver, "local");
+		assert.equal(doctorData.storage.serverUploadsEnabled, true);
+
+		// 2. CLI signup + org create + workspace init (.nahboard.yaml).
+		const signup = await runCli(
+			[
+				"signup",
+				"--server",
+				baseUrl,
+				"--handle",
+				"alice",
+				"--name",
+				"Alice",
+				"--default",
+				"--json",
+			],
+			{ cwd: projectDir, env: cliEnv },
+		);
+		assert.equal(signup.code, 0, signup.stderr);
+
+		const org = await runCli(["org", "create", "--name", "Acme", "--default", "--json"], {
+			cwd: projectDir,
+			env: cliEnv,
+		});
+		assert.equal(org.code, 0, org.stderr);
+
+		const ws = await runCli(["workspace", "create", "--name", "Alpha", "--init", "--json"], {
+			cwd: projectDir,
+			env: cliEnv,
+		});
+		assert.equal(ws.code, 0, ws.stderr);
+		assert.equal(fs.existsSync(path.join(projectDir, ".nahboard.yaml")), true);
+
+		// 3. Upload a file via server local blob storage (`nahboard attach`) and download via `nahboard fetch`.
+		const sampleFile = path.join(tmpDir, "wireframe.txt");
+		fs.writeFileSync(sampleFile, "nahboard-blob-payload-123");
+
+		const attachRes = await runCli(["attach", sampleFile, "--json"], {
+			cwd: projectDir,
+			env: cliEnv,
+		});
+		assert.equal(attachRes.code, 0, attachRes.stderr);
+		const attached = JSON.parse(attachRes.stdout);
+		assert.equal(attached.method, "server-blob");
+		assert.match(attached.uri, /^blob:\/\/acme\//);
+
+		const downloadedFile = path.join(tmpDir, "downloaded.txt");
+		const fetchRes = await runCli(["fetch", attached.uri, downloadedFile, "--json"], {
+			cwd: projectDir,
+			env: cliEnv,
+		});
+		assert.equal(fetchRes.code, 0, fetchRes.stderr);
+		assert.equal(fs.readFileSync(downloadedFile, "utf8"), "nahboard-blob-payload-123");
+
+		// 4. Post referencing the blob and verify FTS5 search finds it on SQLite.
+		const postRes = await runCli(
+			[
+				"post",
+				"--chat",
+				"alpha-dev-1a2b",
+				"--channel",
+				"general",
+				"--title",
+				"Uploaded wireframe",
+				"--body",
+				"Attached latest onboarding diagram for nebula-sprint.",
+				"--attach",
+				`Wireframe=${attached.uri}|v1`,
+				"--json",
+			],
+			{ cwd: projectDir, env: cliEnv },
+		);
+		assert.equal(postRes.code, 0, postRes.stderr);
+
+		const searchRes = await runCli(["search", "nebula-sprint", "--json"], {
+			cwd: projectDir,
+			env: cliEnv,
+		});
+		assert.equal(searchRes.code, 0, searchRes.stderr);
+		const searchData = JSON.parse(searchRes.stdout);
+		assert.equal(searchData.hits.length, 1);
+		assert.equal(searchData.hits[0].attachments[0].kind, "blob");
+		assert.equal(searchData.hits[0].attachments[0].uri, attached.uri);
+
+		// 5. Register signed webhook + ntfy notifiers via CLI and verify live delivery on `nahboard ping`.
+		const secret = "webhook-hmac-secret";
+		const addHook = await runCli(
+			[
+				"notifier",
+				"add",
+				"--kind",
+				"webhook",
+				"--url",
+				`${webhookUrl}/hook`,
+				"--label",
+				"ops",
+				"--secret",
+				secret,
+				"--json",
+			],
+			{ cwd: projectDir, env: cliEnv },
+		);
+		assert.equal(addHook.code, 0, addHook.stderr);
+
+		const addNtfy = await runCli(
+			[
+				"notifier",
+				"add",
+				"--kind",
+				"ntfy",
+				"--url",
+				`${webhookUrl}/ntfy`,
+				"--label",
+				"phone",
+				"--json",
+			],
+			{ cwd: projectDir, env: cliEnv },
+		);
+		assert.equal(addNtfy.code, 0, addNtfy.stderr);
+
+		const pingRes = await runCli(
+			[
+				"ping",
+				"@alice",
+				"--chat",
+				"alpha-dev-1a2b",
+				"--title",
+				"Need release approval",
+				"--body",
+				"Ready to tag v0.1.0 once approved.",
+				"--json",
+			],
+			{ cwd: projectDir, env: cliEnv },
+		);
+		assert.equal(pingRes.code, 0, pingRes.stderr);
+		const pingData = JSON.parse(pingRes.stdout);
+		assert.equal(pingData.notifiers.attempted, 2);
+		assert.equal(pingData.notifiers.delivered, 2);
+
+		const hookDelivery = receivedWebhooks.find((w) => w.path === "/hook");
+		assert.ok(hookDelivery, "expected signed webhook delivery");
+		const expectedSig =
+			"sha256=" + crypto.createHmac("sha256", secret).update(hookDelivery.body).digest("hex");
+		assert.equal(hookDelivery.headers["x-nahboard-signature"], expectedSig);
+		assert.equal(JSON.parse(hookDelivery.body).title, "Need release approval");
+
+		const ntfyDelivery = receivedWebhooks.find((w) => w.path === "/ntfy");
+		assert.ok(ntfyDelivery, "expected ntfy delivery");
+		assert.equal(ntfyDelivery.headers.title, "Need release approval");
+
+		// 6. Verify legacy .board.yaml fallback still resolves org/workspace cleanly.
+		const legacyRepoDir = path.join(tmpDir, "legacy-repo");
+		fs.mkdirSync(legacyRepoDir, { recursive: true });
+		fs.writeFileSync(
+			path.join(legacyRepoDir, ".board.yaml"),
+			`server: ${baseUrl}\norganization: acme\nworkspace: alpha\n`,
+		);
+		const whoamiLegacy = await runCli(["whoami", "--json"], {
+			cwd: legacyRepoDir,
+			env: cliEnv,
+		});
+		assert.equal(whoamiLegacy.code, 0, whoamiLegacy.stderr);
+		const whoamiData = JSON.parse(whoamiLegacy.stdout);
+		assert.equal(whoamiData.org.slug, "acme");
+		assert.equal(whoamiData.workspace.slug, "alpha");
+	});
+});
