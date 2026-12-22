@@ -1,10 +1,31 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type { AppBindings, MemberRole } from "../../types.ts";
-import { requireAuth, resolveOrgAccess } from "../../lib/auth.ts";
+import { canManageOrg, requireAuth, resolveOrgAccess } from "../../lib/auth.ts";
 import { generateToken, newId, slugify } from "../../lib/crypto.ts";
 import { logEvent } from "../../lib/log.ts";
+import {
+	getOrgPlan,
+	getOrgUsage,
+	isHostedMode,
+	isReservedOrgSlug,
+	insertMember,
+	ownedFreeSql,
+	retentionCutoff,
+	PLAN_DEFINITIONS,
+	recordAuditLog,
+} from "../../lib/plans.ts";
 
 export const orgRoutes = new Hono<AppBindings>();
+
+async function canManage(c: Context<AppBindings>, access: { orgId: string; role: MemberRole }) {
+	return (
+		canManageOrg(access.role) &&
+		(access.role === "owner" ||
+			(await getOrgPlan(c.get("db"), c.env, access.orgId)).limits.features.auditLog)
+	);
+}
+
+const VALID_ROLES = new Set<MemberRole>(["owner", "admin", "member"]);
 
 interface OrgListRow {
 	id: string;
@@ -94,6 +115,26 @@ orgRoutes.post("/api/orgs", requireAuth, async (c) => {
 	if (!slug || slug.length < 2) {
 		return c.json({ error: "Organization slug must be at least 2 alphanumeric characters" }, 400);
 	}
+	if (isHostedMode(c.env) && isReservedOrgSlug(slug)) {
+		return c.json({ error: `Organization slug '${slug}' is reserved` }, 400);
+	}
+
+	const maxOwnedFree = isHostedMode(c.env) ? PLAN_DEFINITIONS.free.maxOwnedFreeOrgs : null;
+
+	const quotaGuard = c.get("quotaGuard");
+	if (quotaGuard) {
+		const guard = await quotaGuard({
+			action: "org.create",
+			userId: auth.userId,
+			env: c.env,
+		});
+		if (!guard.allowed) {
+			return c.json(
+				{ error: guard.error ?? "Quota exceeded", code: guard.code },
+				guard.status ?? 402,
+			);
+		}
+	}
 
 	const existing = await db
 		.prepare("SELECT id FROM organizations WHERE slug = ?")
@@ -109,26 +150,64 @@ orgRoutes.post("/api/orgs", requireAuth, async (c) => {
 	const description = (body.description ?? "").trim();
 	const storageUri = (body.storageUri ?? body.driveUrl ?? "").trim();
 
-	await db.batch([
+	const [created] = await db.batch([
 		db
 			.prepare(
 				`INSERT INTO organizations (id, owner_user_id, slug, name, description, storage_uri, drive_url, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ? IS NULL OR (${ownedFreeSql}) < ? ON CONFLICT(slug) DO NOTHING`,
 			)
-			.bind(orgId, auth.userId, slug, name, description, storageUri, storageUri, now),
+			.bind(
+				orgId,
+				auth.userId,
+				slug,
+				name,
+				description,
+				storageUri,
+				storageUri,
+				now,
+				maxOwnedFree,
+				auth.userId,
+				maxOwnedFree,
+			),
 		db
 			.prepare(
-				"INSERT INTO org_members (org_id, user_id, role, joined_at) VALUES (?, ?, 'owner', ?)",
+				"INSERT INTO org_members (org_id, user_id, role, joined_at) SELECT id, ?, 'owner', ? FROM organizations WHERE id=?",
 			)
-			.bind(orgId, auth.userId, now),
+			.bind(auth.userId, now, orgId),
+		db
+			.prepare(
+				`INSERT INTO org_subscriptions (org_id, plan_tier, status, extra_blob_gb, created_at, updated_at)
+			SELECT id,'free','active',0,?,? FROM organizations WHERE id=?`,
+			)
+			.bind(now, now, orgId),
 		// Every organization starts with an org-level #general channel.
 		db
 			.prepare(
 				`INSERT INTO channels (id, org_id, workspace_id, slug, name, description, created_at)
-			VALUES (?, ?, NULL, 'general', 'general', 'Org-wide cross-project discussion', ?)`,
+			SELECT ?,id,NULL,'general','general','Org-wide cross-project discussion',? FROM organizations WHERE id=?`,
 			)
-			.bind(generalChannelId, orgId, now),
+			.bind(generalChannelId, now, orgId),
 	]);
+
+	if (!created.meta.changes) {
+		if (await db.prepare("SELECT 1 FROM organizations WHERE slug=?").bind(slug).first())
+			return c.json({ error: "Organization slug already taken" }, 409);
+		return c.json(
+			{
+				error: `Free accounts can own up to ${maxOwnedFree} organizations`,
+				code: "QUOTA_EXCEEDED",
+			},
+			402,
+		);
+	}
+	await recordAuditLog(db, {
+		orgId,
+		actorUserId: auth.userId,
+		action: "org.created",
+		targetType: "org",
+		targetId: orgId,
+		detail: { slug, name },
+	});
 
 	logEvent("info", "org.created", { orgId, slug, userId: auth.userId });
 
@@ -164,7 +243,7 @@ orgRoutes.get("/api/orgs/:orgRef", requireAuth, async (c) => {
 	}
 	const orgId = resolved.access.orgId;
 
-	const [membersRes, workspacesRes, channelsRes] = await Promise.all([
+	const [membersRes, workspacesRes, channelsRes, plan] = await Promise.all([
 		db
 			.prepare(
 				`SELECT u.id, u.handle, u.display_name, om.role, om.joined_at
@@ -226,6 +305,7 @@ orgRoutes.get("/api/orgs/:orgRef", requireAuth, async (c) => {
 				entry_count: number;
 				last_activity: string | null;
 			}>(),
+		getOrgPlan(db, c.env, orgId),
 	]);
 
 	return c.json({
@@ -236,6 +316,9 @@ orgRoutes.get("/api/orgs/:orgRef", requireAuth, async (c) => {
 			description: resolved.access.orgDescription,
 			storageUri: resolved.access.storageUri,
 			driveUrl: resolved.access.storageUri,
+			githubOrgLogin: resolved.access.githubOrgLogin || null,
+			allowedEmailDomain: resolved.access.allowedEmailDomain || null,
+			planTier: plan.tier,
 			role: resolved.access.role,
 		},
 		members: (membersRes.results ?? []).map((m) => ({
@@ -275,11 +358,232 @@ orgRoutes.get("/api/orgs/:orgRef", requireAuth, async (c) => {
 	});
 });
 
+orgRoutes.get("/api/orgs/:orgRef/usage", requireAuth, async (c) => {
+	const auth = c.get("auth");
+	const db = c.get("db");
+	const resolved = await resolveOrgAccess(db, auth, c.req.param("orgRef"));
+	if ("error" in resolved) {
+		return c.json({ error: resolved.error }, resolved.status);
+	}
+
+	const [plan, usage] = await Promise.all([
+		getOrgPlan(db, c.env, resolved.access.orgId),
+		getOrgUsage(db, resolved.access.orgId),
+	]);
+
+	return c.json({
+		org: {
+			id: resolved.access.orgId,
+			slug: resolved.access.orgSlug,
+			name: resolved.access.orgName,
+		},
+		hostedMode: isHostedMode(c.env),
+		plan: {
+			tier: plan.tier,
+			label: plan.limits.label,
+			status: plan.status,
+			currentPeriodEnd: plan.subscription?.current_period_end ?? null,
+		},
+		usage,
+		limits: {
+			maxHumans: plan.limits.maxHumans,
+			maxBlobBytes: plan.limits.maxBlobBytes,
+			maxBlobFileBytes: isHostedMode(c.env)
+				? Math.min(plan.limits.maxBlobFileBytes, c.get("blobStore").maxBytes)
+				: c.get("blobStore").maxBytes,
+			maxEntries: plan.limits.maxEntries,
+			maxTextBytes: plan.limits.maxTextBytes,
+			maxMessageBytes: plan.limits.maxMessageBytes,
+			maxSnippetBytes: plan.limits.maxSnippetBytes,
+			retentionDays: plan.limits.retentionDays,
+			minPollIntervalSec: plan.limits.minPollIntervalSec,
+			maxNotifiersPerUser: plan.limits.maxNotifiersPerUser,
+		},
+		features: plan.limits.features,
+	});
+});
+
+orgRoutes.get("/api/orgs/:orgRef/audit", requireAuth, async (c) => {
+	const auth = c.get("auth");
+	const db = c.get("db");
+	const resolved = await resolveOrgAccess(db, auth, c.req.param("orgRef"));
+	if ("error" in resolved) {
+		return c.json({ error: resolved.error }, resolved.status);
+	}
+	if (!(await canManage(c, resolved.access))) {
+		return c.json({ error: "Only organization owners and admins can view audit logs" }, 403);
+	}
+
+	const plan = await getOrgPlan(db, c.env, resolved.access.orgId);
+	if (!plan.limits.features.auditLog) {
+		return c.json(
+			{
+				error: "Audit logs require the Team or Enterprise plan in hosted mode.",
+				code: "FEATURE_REQUIRED",
+				feature: "auditLog",
+			},
+			402,
+		);
+	}
+
+	const limit = Math.min(Math.max(Number(c.req.query("limit") ?? 50) || 50, 1), 200);
+	const rows = await db
+		.prepare(
+			`SELECT a.id, a.org_id, a.actor_user_id, u.handle AS actor_handle,
+				a.action, a.target_type, a.target_id, a.detail_json, a.created_at
+			FROM audit_logs a
+			LEFT JOIN users u ON u.id = a.actor_user_id
+			WHERE a.org_id = ?
+			ORDER BY a.created_at DESC
+			LIMIT ?`,
+		)
+		.bind(resolved.access.orgId, limit)
+		.all<{
+			id: string;
+			org_id: string;
+			actor_user_id: string | null;
+			actor_handle: string | null;
+			action: string;
+			target_type: string;
+			target_id: string;
+			detail_json: string;
+			created_at: string;
+		}>();
+
+	return c.json({
+		orgSlug: resolved.access.orgSlug,
+		events: (rows.results ?? []).map((r) => {
+			let detail: unknown = {};
+			try {
+				detail = JSON.parse(r.detail_json || "{}");
+			} catch {
+				detail = {};
+			}
+			return {
+				id: r.id,
+				action: r.action,
+				actorUserId: r.actor_user_id,
+				actorHandle: r.actor_handle,
+				targetType: r.target_type,
+				targetId: r.target_id,
+				detail,
+				createdAt: r.created_at,
+			};
+		}),
+	});
+});
+
+// 1-click portable JSON export so teams are never locked into Hosted Cloud.
+orgRoutes.get("/api/orgs/:orgRef/export", requireAuth, async (c) => {
+	const auth = c.get("auth");
+	const db = c.get("db");
+	const resolved = await resolveOrgAccess(db, auth, c.req.param("orgRef"));
+	if ("error" in resolved) {
+		return c.json({ error: resolved.error }, resolved.status);
+	}
+	const orgId = resolved.access.orgId;
+
+	const cutoff = retentionCutoff((await getOrgPlan(db, c.env, orgId)).limits);
+	const [members, workspaces, channels, entries, pings, pingMessages, blobs] = await Promise.all([
+		db
+			.prepare(
+				`SELECT u.id, u.handle, u.display_name, om.role, om.joined_at
+				FROM org_members om JOIN users u ON u.id = om.user_id
+				WHERE om.org_id = ? ORDER BY om.joined_at ASC`,
+			)
+			.bind(orgId)
+			.all(),
+		db
+			.prepare(
+				`SELECT id, slug, name, description, storage_uri, drive_url, created_at
+				FROM workspaces WHERE org_id = ? ORDER BY slug ASC`,
+			)
+			.bind(orgId)
+			.all(),
+		db
+			.prepare(
+				`SELECT id, workspace_id, slug, name, description, created_at
+				FROM channels WHERE org_id = ? ORDER BY created_at ASC`,
+			)
+			.bind(orgId)
+			.all(),
+		db
+			.prepare(
+				`SELECT id, workspace_id, channel_id, thread_id, kind, author_user_id, chat_id, app_name, device_name,
+					title, body, attachments_text, status, metadata_json, created_at, updated_at
+				FROM entries WHERE org_id = ? AND status != 'deleted' AND created_at>=? ORDER BY created_at ASC`,
+			)
+			.bind(orgId, cutoff)
+			.all(),
+		db
+			.prepare(
+				`SELECT id, target_user_id, sender_user_id, sender_chat_id, sender_app, sender_device,
+					location, title, body, status, ref_entry_id, ref_chat_id, created_at, resolved_at
+				FROM human_pings WHERE org_id = ? AND (sender_user_id=? OR target_user_id=?) ORDER BY created_at ASC`,
+			)
+			.bind(orgId, auth.userId, auth.userId)
+			.all(),
+		db
+			.prepare(
+				`SELECT m.id, m.ping_id, m.author_user_id, m.sender_chat_id, m.sender_app, m.sender_device, m.body, m.created_at
+				FROM human_ping_messages m
+				JOIN human_pings p ON p.id = m.ping_id
+				WHERE p.org_id = ? AND (p.sender_user_id=? OR p.target_user_id=?) ORDER BY m.created_at ASC`,
+			)
+			.bind(orgId, auth.userId, auth.userId)
+			.all(),
+		db
+			.prepare(
+				`SELECT id, key, file_name, content_type, size_bytes, sha256, uploaded_by_user_id, created_at
+				FROM blobs WHERE org_id = ? AND deleted_at IS NULL ORDER BY created_at ASC`,
+			)
+			.bind(orgId)
+			.all(),
+	]);
+
+	await recordAuditLog(db, {
+		orgId,
+		actorUserId: auth.userId,
+		action: "org.exported",
+		targetType: "org",
+		targetId: orgId,
+	});
+
+	const payload = {
+		schemaVersion: 1,
+		exportedAt: new Date().toISOString(),
+		org: {
+			id: resolved.access.orgId,
+			slug: resolved.access.orgSlug,
+			name: resolved.access.orgName,
+			description: resolved.access.orgDescription,
+			storageUri: resolved.access.storageUri,
+			githubOrgLogin: resolved.access.githubOrgLogin || null,
+			allowedEmailDomain: resolved.access.allowedEmailDomain || null,
+		},
+		members: members.results ?? [],
+		workspaces: workspaces.results ?? [],
+		channels: channels.results ?? [],
+		entries: entries.results ?? [],
+		pings: pings.results ?? [],
+		pingMessages: pingMessages.results ?? [],
+		blobs: blobs.results ?? [],
+	};
+
+	c.header(
+		"Content-Disposition",
+		`attachment; filename="nahboard-export-${resolved.access.orgSlug}.json"`,
+	);
+	return c.json(payload);
+});
+
 interface PatchOrgBody {
 	name?: string;
 	description?: string;
 	storageUri?: string;
 	driveUrl?: string;
+	githubOrgLogin?: string | null;
+	allowedEmailDomain?: string | null;
 }
 
 orgRoutes.patch("/api/orgs/:orgRef", requireAuth, async (c) => {
@@ -289,8 +593,8 @@ orgRoutes.patch("/api/orgs/:orgRef", requireAuth, async (c) => {
 	if ("error" in resolved) {
 		return c.json({ error: resolved.error }, resolved.status);
 	}
-	if (resolved.access.role !== "owner") {
-		return c.json({ error: "Only organization owners can update org settings" }, 403);
+	if (!(await canManage(c, resolved.access))) {
+		return c.json({ error: "Only organization owners and admins can update org settings" }, 403);
 	}
 
 	const body = await c.req.json<PatchOrgBody>().catch(() => ({}) as PatchOrgBody);
@@ -301,12 +605,64 @@ orgRoutes.patch("/api/orgs/:orgRef", requireAuth, async (c) => {
 	const rawStorage = body.storageUri !== undefined ? body.storageUri : body.driveUrl;
 	const nextStorageUri = rawStorage !== undefined ? rawStorage.trim() : resolved.access.storageUri;
 
+	let nextGithubOrgLogin = resolved.access.githubOrgLogin;
+	let nextAllowedEmailDomain = resolved.access.allowedEmailDomain;
+
+	const changingAutoJoin =
+		body.githubOrgLogin !== undefined || body.allowedEmailDomain !== undefined;
+	if (changingAutoJoin) {
+		const plan = await getOrgPlan(db, c.env, resolved.access.orgId);
+		if (!plan.limits.features.githubOrgSync) {
+			return c.json(
+				{
+					error:
+						"GitHub Org and email domain auto-join require the Team or Enterprise plan in hosted mode.",
+					code: "FEATURE_REQUIRED",
+					feature: "githubOrgSync",
+				},
+				402,
+			);
+		}
+		if (body.githubOrgLogin !== undefined) {
+			nextGithubOrgLogin = (body.githubOrgLogin ?? "").trim().replace(/^@/, "").toLowerCase();
+		}
+		if (body.allowedEmailDomain !== undefined) {
+			nextAllowedEmailDomain = (body.allowedEmailDomain ?? "")
+				.trim()
+				.replace(/^@/, "")
+				.toLowerCase();
+		}
+	}
+
 	await db
 		.prepare(
-			"UPDATE organizations SET name = ?, description = ?, storage_uri = ?, drive_url = ? WHERE id = ?",
+			`UPDATE organizations
+			SET name = ?, description = ?, storage_uri = ?, drive_url = ?, github_org_login = ?, allowed_email_domain = ?
+			WHERE id = ?`,
 		)
-		.bind(nextName, nextDescription, nextStorageUri, nextStorageUri, resolved.access.orgId)
+		.bind(
+			nextName,
+			nextDescription,
+			nextStorageUri,
+			nextStorageUri,
+			nextGithubOrgLogin,
+			nextAllowedEmailDomain,
+			resolved.access.orgId,
+		)
 		.run();
+
+	await recordAuditLog(db, {
+		orgId: resolved.access.orgId,
+		actorUserId: auth.userId,
+		action: "org.updated",
+		targetType: "org",
+		targetId: resolved.access.orgId,
+		detail: {
+			name: nextName,
+			githubOrgLogin: nextGithubOrgLogin || null,
+			allowedEmailDomain: nextAllowedEmailDomain || null,
+		},
+	});
 
 	return c.json({
 		org: {
@@ -316,8 +672,129 @@ orgRoutes.patch("/api/orgs/:orgRef", requireAuth, async (c) => {
 			description: nextDescription,
 			storageUri: nextStorageUri,
 			driveUrl: nextStorageUri,
+			githubOrgLogin: nextGithubOrgLogin || null,
+			allowedEmailDomain: nextAllowedEmailDomain || null,
 		},
 	});
+});
+
+interface UpdateMemberBody {
+	role?: MemberRole;
+}
+
+orgRoutes.patch("/api/orgs/:orgRef/members/:userId", requireAuth, async (c) => {
+	const auth = c.get("auth");
+	const db = c.get("db");
+	const resolved = await resolveOrgAccess(db, auth, c.req.param("orgRef"));
+	if ("error" in resolved) {
+		return c.json({ error: resolved.error }, resolved.status);
+	}
+	if (!(await canManage(c, resolved.access))) {
+		return c.json({ error: "Only organization owners and admins can manage members" }, 403);
+	}
+
+	const targetUserId = c.req.param("userId");
+	const body = await c.req.json<UpdateMemberBody>().catch(() => ({}) as UpdateMemberBody);
+	const nextRole = body.role;
+	if (!nextRole || !VALID_ROLES.has(nextRole)) {
+		return c.json({ error: "role must be one of: owner, admin, member" }, 400);
+	}
+
+	const existing = await db
+		.prepare("SELECT role FROM org_members WHERE org_id = ? AND user_id = ?")
+		.bind(resolved.access.orgId, targetUserId)
+		.first<{ role: MemberRole }>();
+	if (!existing) {
+		return c.json({ error: "Member not found in organization" }, 404);
+	}
+
+	if ((existing.role === "owner" || nextRole === "owner") && resolved.access.role !== "owner") {
+		return c.json({ error: "Only organization owners can promote or modify owner roles" }, 403);
+	}
+
+	const plan = await getOrgPlan(db, c.env, resolved.access.orgId);
+	if (nextRole === "admin" && !plan.limits.features.githubOrgSync)
+		return c.json(
+			{ error: "Admin roles require Team or Enterprise", code: "FEATURE_REQUIRED" },
+			402,
+		);
+	const cap =
+		nextRole === "owner" && existing.role !== "owner" && plan.tier === "free"
+			? PLAN_DEFINITIONS.free.maxOwnedFreeOrgs
+			: null;
+	const result = await db
+		.prepare(`UPDATE org_members SET role=? WHERE org_id=? AND user_id=? AND role=?
+        AND (role!='owner' OR ?='owner' OR (SELECT COUNT(*) FROM org_members WHERE org_id=? AND role='owner')>1)
+        AND (? IS NULL OR (${ownedFreeSql}) < ?)`)
+		.bind(
+			nextRole,
+			resolved.access.orgId,
+			targetUserId,
+			existing.role,
+			nextRole,
+			resolved.access.orgId,
+			cap,
+			targetUserId,
+			cap,
+		)
+		.run();
+	if (!result.meta.changes)
+		return cap !== null
+			? c.json({ error: "Free organization ownership limit reached", code: "QUOTA_EXCEEDED" }, 402)
+			: c.json({ error: "Cannot demote the last owner or change a stale role" }, 400);
+
+	await recordAuditLog(db, {
+		orgId: resolved.access.orgId,
+		actorUserId: auth.userId,
+		action: "member.role_updated",
+		targetType: "user",
+		targetId: targetUserId,
+		detail: { previousRole: existing.role, role: nextRole },
+	});
+
+	return c.json({ ok: true, orgId: resolved.access.orgId, userId: targetUserId, role: nextRole });
+});
+
+orgRoutes.delete("/api/orgs/:orgRef/members/:userId", requireAuth, async (c) => {
+	const auth = c.get("auth");
+	const db = c.get("db");
+	const resolved = await resolveOrgAccess(db, auth, c.req.param("orgRef"));
+	if ("error" in resolved) {
+		return c.json({ error: resolved.error }, resolved.status);
+	}
+	const targetUserId = c.req.param("userId");
+	const isSelf = targetUserId === auth.userId;
+	if (!isSelf && !(await canManage(c, resolved.access))) {
+		return c.json({ error: "Only organization owners and admins can remove members" }, 403);
+	}
+
+	const existing = await db
+		.prepare("SELECT role FROM org_members WHERE org_id = ? AND user_id = ?")
+		.bind(resolved.access.orgId, targetUserId)
+		.first<{ role: MemberRole }>();
+	if (!existing) {
+		return c.json({ error: "Member not found in organization" }, 404);
+	}
+	if (existing.role === "owner" && resolved.access.role !== "owner") {
+		return c.json({ error: "Only organization owners can remove an owner" }, 403);
+	}
+	const removed = await db
+		.prepare(`DELETE FROM org_members WHERE org_id=? AND user_id=? AND role=?
+        AND (role!='owner' OR (SELECT COUNT(*) FROM org_members WHERE org_id=? AND role='owner')>1)`)
+		.bind(resolved.access.orgId, targetUserId, existing.role, resolved.access.orgId)
+		.run();
+	if (!removed.meta.changes)
+		return c.json({ error: "Cannot remove the last owner or change a stale role" }, 400);
+
+	await recordAuditLog(db, {
+		orgId: resolved.access.orgId,
+		actorUserId: auth.userId,
+		action: "member.removed",
+		targetType: "user",
+		targetId: targetUserId,
+	});
+
+	return c.json({ ok: true, orgId: resolved.access.orgId, userId: targetUserId });
 });
 
 orgRoutes.post("/api/orgs/:orgRef/invites", requireAuth, async (c) => {
@@ -326,6 +803,9 @@ orgRoutes.post("/api/orgs/:orgRef/invites", requireAuth, async (c) => {
 	const resolved = await resolveOrgAccess(db, auth, c.req.param("orgRef"));
 	if ("error" in resolved) {
 		return c.json({ error: resolved.error }, resolved.status);
+	}
+	if (!(await canManage(c, resolved.access)) && isHostedMode(c.env)) {
+		return c.json({ error: "Only organization owners and admins can create invites" }, 403);
 	}
 
 	const now = new Date();
@@ -338,6 +818,14 @@ orgRoutes.post("/api/orgs/:orgRef/invites", requireAuth, async (c) => {
 		)
 		.bind(code, resolved.access.orgId, auth.userId, expiresAt, now.toISOString())
 		.run();
+
+	await recordAuditLog(db, {
+		orgId: resolved.access.orgId,
+		actorUserId: auth.userId,
+		action: "invite.created",
+		targetType: "invite",
+		targetId: code.slice(0, 8) + "…",
+	});
 
 	return c.json(
 		{ code, orgId: resolved.access.orgId, orgSlug: resolved.access.orgSlug, expiresAt },
@@ -374,13 +862,54 @@ orgRoutes.post("/api/invites/:code/accept", requireAuth, async (c) => {
 		return c.json({ error: "Invite code has expired" }, 410);
 	}
 
-	const now = new Date().toISOString();
-	await db
-		.prepare(
-			"INSERT OR IGNORE INTO org_members (org_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?)",
-		)
-		.bind(invite.org_id, auth.userId, now)
-		.run();
+	const alreadyMember = await db
+		.prepare("SELECT role FROM org_members WHERE org_id = ? AND user_id = ?")
+		.bind(invite.org_id, auth.userId)
+		.first<{ role: MemberRole }>();
+
+	if (!alreadyMember) {
+		const stale = await db
+			.prepare(
+				"SELECT 1 FROM org_departures d JOIN org_invites i ON i.org_id=d.org_id WHERE i.code=? AND d.user_id=? AND d.removed_at>=i.created_at",
+			)
+			.bind(code, auth.userId)
+			.first();
+		if (stale) return c.json({ error: "A fresh invitation is required" }, 403);
+		const plan = await getOrgPlan(db, c.env, invite.org_id);
+		const quotaGuard = c.get("quotaGuard");
+		if (quotaGuard) {
+			const guard = await quotaGuard({
+				action: "invite.accept",
+				orgId: invite.org_id,
+				userId: auth.userId,
+				env: c.env,
+			});
+			if (!guard.allowed) {
+				return c.json(
+					{ error: guard.error ?? "Quota exceeded", code: guard.code },
+					guard.status ?? 402,
+				);
+			}
+		}
+
+		const now = new Date().toISOString();
+		if (!(await insertMember(db, invite.org_id, auth.userId, now, plan.limits.maxHumans, code))) {
+			if (
+				!(await db
+					.prepare("SELECT 1 FROM org_members WHERE org_id=? AND user_id=?")
+					.bind(invite.org_id, auth.userId)
+					.first())
+			)
+				return c.json({ error: "Organization seat limit reached", code: "QUOTA_EXCEEDED" }, 402);
+		} else
+			await recordAuditLog(db, {
+				orgId: invite.org_id,
+				actorUserId: auth.userId,
+				action: "invite.accepted",
+				targetType: "user",
+				targetId: auth.userId,
+			});
+	}
 
 	logEvent("info", "org.invite_accepted", { orgId: invite.org_id, userId: auth.userId });
 

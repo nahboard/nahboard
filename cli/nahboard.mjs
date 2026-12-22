@@ -97,6 +97,7 @@ function saveCredentials(creds) {
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 	const file = getCredentialsPath();
 	fs.writeFileSync(file, `${JSON.stringify(creds, null, 2)}\n`, { mode: 0o600 });
+	fs.chmodSync(file, 0o600);
 }
 
 function loadSessions() {
@@ -365,6 +366,20 @@ function resolveContext(flags, { requireOrg = false, requireWorkspace = false } 
 		DEFAULT_SERVER
 	).replace(/\/+$/, "");
 
+	// A checked-in repo config must never redirect an existing profile or environment token.
+	const credentialServer = envToken
+		? envServer || DEFAULT_SERVER
+		: profile?.server || DEFAULT_SERVER;
+	if (
+		!flags.server &&
+		!envServer &&
+		repoConfig?.server &&
+		server !== credentialServer.replace(/\/+$/, "")
+	) {
+		die(
+			"Repository server differs from the credential server. Select a matching profile or pass --server explicitly.",
+		);
+	}
 	const org =
 		(typeof flags.org === "string" ? flags.org : null) ||
 		envVar("NAHBOARD_ORG", "BOARDS_ORG") ||
@@ -415,6 +430,19 @@ function resolveContext(flags, { requireOrg = false, requireWorkspace = false } 
 		localStorageDir,
 		rcloneRemote,
 	};
+}
+
+function boundedSeconds(raw, fallback, maximum = 3600) {
+	const value = Number(raw);
+	return Number.isFinite(value) && value >= 1 ? Math.min(Math.ceil(value), maximum) : fallback;
+}
+
+function formatBytesCli(bytes) {
+	const b = Number(bytes || 0);
+	if (b >= 1073741824) return `${(b / 1073741824).toFixed(2)} GB`;
+	if (b >= 1048576) return `${(b / 1048576).toFixed(1)} MB`;
+	if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
+	return `${b} B`;
 }
 
 async function apiRequest(server, token, apiPath, options = {}) {
@@ -624,8 +652,10 @@ function printHelp() {
 
 Accounts & Diagnostics:
   nahboard signup --handle <h> --name <n> [--server <url>] [--signup-code <code>] [--profile <name>] [--default]
-  nahboard login --token <tok> [--server <url>] [--profile <name>] [--default]
+  nahboard login [--token <tok>] [--server <url>] [--profile <name>] [--no-open] [--default]
   nahboard whoami [--org <slug>] [--json]
+  nahboard usage [--org <slug>] [--json]                     Show org plan, seat count, blob storage, and limits
+  nahboard export [outFile|-] [--org <slug>]                 Export full org data as portable JSON
   nahboard doctor [--json]                                   Check server health, storage driver, and rclone
   nahboard open [--org <slug>] [--workspace <slug>] [--all] [--browser <app>] [--chrome-profile <dir>] [--print]
 
@@ -856,11 +886,43 @@ WantedBy=default.target
 		`Watching ${ctx.server} for device='${device}' (interval=${intervalSec}s, ttl=${ttlHours}h, maxWakes=${maxWakesPerHour}/hr, mode=${mode}${dryRun ? ", dry-run" : ""})`,
 	);
 
+	let effectiveIntervalSec = intervalSec;
+	let idlePolls = 0;
+
 	async function pollOnce() {
 		const qs = new URLSearchParams({ unacked: "true", device, limit: "30" });
-		const res = await apiRequest(ctx.server, ctx.token, `/api/notifications?${qs.toString()}`);
+		const rawRes = await fetch(`${ctx.server}/api/notifications?${qs.toString()}`, {
+			headers: { Authorization: `Bearer ${ctx.token}` },
+		});
+		const serverFloorRaw = rawRes.headers.get("X-Poll-Interval");
+		const res = await rawRes.json().catch(() => ({}));
+		if (rawRes.status === 429) {
+			const retryAfter = boundedSeconds(rawRes.headers.get("Retry-After") || res.retryAfter, 60);
+			effectiveIntervalSec = Math.max(effectiveIntervalSec, retryAfter, 5);
+			log(`Rate limited; backing off to ${effectiveIntervalSec}s.`);
+			return false;
+		}
+		if (!rawRes.ok) {
+			throw new Error(res.error || `HTTP ${rawRes.status} from /api/notifications`);
+		}
+		const serverFloor = boundedSeconds(serverFloorRaw || res.pollIntervalSec, 0);
+		const baseInterval =
+			Number.isFinite(serverFloor) && serverFloor > 0
+				? Math.max(intervalSec, serverFloor)
+				: intervalSec;
+
 		const items = res.notifications || [];
-		if (!items.length) return;
+		if (!items.length) {
+			idlePolls = serverFloor ? idlePolls + 1 : 0;
+			const multiplier = idlePolls >= 6 ? 3 : idlePolls >= 3 ? 2 : idlePolls >= 2 ? 1.5 : 1;
+			effectiveIntervalSec = Math.min(
+				Math.round(baseInterval * multiplier),
+				Math.max(baseInterval, 180),
+			);
+			return false;
+		}
+		idlePolls = 0;
+		effectiveIntervalSec = baseInterval;
 
 		const sessions = loadSessions();
 		const wakeState = loadWakeState();
@@ -968,7 +1030,7 @@ WantedBy=default.target
 			log(`Poll error: ${err.message || err}`);
 		}
 		if (once) break;
-		await sleep(intervalSec * 1000);
+		await sleep(effectiveIntervalSec * 1000);
 	}
 }
 
@@ -1752,13 +1814,79 @@ async function main() {
 	}
 
 	if (cmd === "login") {
-		const token = typeof flags.token === "string" ? flags.token : "";
-		if (!token) die("--token is required");
 		const server = (
 			typeof flags.server === "string"
 				? flags.server
 				: envVar("NAHBOARD_SERVER", "BOARDS_SERVER") || DEFAULT_SERVER
 		).replace(/\/+$/, "");
+		let token = typeof flags.token === "string" ? flags.token : "";
+		let defaultOrgFromDevice = null;
+
+		if (!token) {
+			// RFC 8628 browser device authorization flow (GitHub / Google / Email Magic Link).
+			const startRes = await fetch(`${server}/api/auth/device/code`, {
+				redirect: "error",
+				signal: AbortSignal.timeout(15000),
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ clientName: `nahboard-cli (${os.hostname()})` }),
+			});
+			const startData = await startRes.json().catch(() => ({}));
+			if (!startRes.ok || !startData.deviceCode) {
+				die(
+					startData.error ||
+						`Device flow login unavailable on ${server} (HTTP ${startRes.status}). Use --token <tok> instead.`,
+				);
+			}
+
+			const verification = new URL(startData.verificationUriComplete);
+			if (
+				!["https:", "http:"].includes(verification.protocol) ||
+				verification.origin !== new URL(server).origin ||
+				verification.username ||
+				verification.password ||
+				verification.pathname !== "/device" ||
+				!/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(startData.userCode) ||
+				verification.searchParams.get("code") !== startData.userCode
+			) {
+				die("Invalid device verification URL or code");
+			}
+			const show = asJson ? console.error : console.log;
+			show(`To sign in, open: ${verification.href}`);
+			show(`Confirmation code: ${startData.userCode}`);
+			if (!flags["no-open"]) openUrlInBrowser(verification.href);
+
+			let pollMs = boundedSeconds(startData.interval, 5, 60) * 1000;
+			const deadline = Date.now() + boundedSeconds(startData.expiresIn, 600, 600) * 1000;
+			while (Date.now() < deadline) {
+				await sleep(Math.min(pollMs, deadline - Date.now()));
+				if (Date.now() >= deadline) break;
+				const pollRes = await fetch(`${server}/api/auth/device/token`, {
+					redirect: "error",
+					signal: AbortSignal.timeout(Math.min(15000, deadline - Date.now())),
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ deviceCode: startData.deviceCode }),
+				});
+				const pollData = await pollRes.json().catch(() => ({}));
+				if (pollRes.ok && pollData.token) {
+					token = pollData.token;
+					defaultOrgFromDevice = pollData.defaultOrgSlug || null;
+					break;
+				}
+				if (pollRes.status === 429 || pollData.error === "slow_down") {
+					pollMs = Math.max(
+						pollMs + 5000,
+						boundedSeconds(pollRes.headers.get("Retry-After"), 5) * 1000,
+					);
+					continue;
+				}
+				if (pollRes.status === 428 || pollData.error === "authorization_pending") continue;
+				die(pollData.error || `Device login failed (HTTP ${pollRes.status})`);
+			}
+			if (!token) die("Device login timed out before approval.");
+		}
+
 		const me = await apiRequest(server, token, "/api/me");
 		const profileName =
 			(typeof flags.profile === "string" ? flags.profile : null) || me.user.handle;
@@ -1774,13 +1902,67 @@ async function main() {
 		if (!creds.defaultProfile || flags.default) {
 			creds.defaultProfile = profileName;
 		}
+		if (defaultOrgFromDevice && (!creds.defaultOrg || flags.default)) {
+			creds.defaultOrg = defaultOrgFromDevice;
+		}
 		saveCredentials(creds);
 
 		if (asJson) {
-			printJson({ profile: profileName, me });
+			printJson({ profile: profileName, defaultOrg: defaultOrgFromDevice, me });
 		} else {
 			console.log(`Logged in as @${me.user.handle} → profile '${profileName}' (${server})`);
+			if (defaultOrgFromDevice) console.log(`Default org: ${defaultOrgFromDevice}`);
 		}
+		return;
+	}
+
+	if (cmd === "usage") {
+		const ctx = resolveContext(flags, { requireOrg: true });
+		const res = await apiRequest(
+			ctx.server,
+			ctx.token,
+			`/api/orgs/${encodeURIComponent(ctx.org)}/usage`,
+		);
+		if (asJson) {
+			printJson(res);
+			return;
+		}
+		const u = res.usage || {};
+		const l = res.limits || {};
+		console.log(`Org:         ${res.org.name} (${res.org.slug})`);
+		console.log(`Plan:        ${res.plan.label} (${res.plan.tier}, ${res.plan.status})`);
+		console.log(
+			`Humans:      ${u.memberCount}${l.maxHumans ? ` / ${l.maxHumans}` : " (unlimited)"}`,
+		);
+		console.log(
+			`Storage:     ${formatBytesCli(u.blobBytes)}${l.maxBlobBytes ? ` / ${formatBytesCli(l.maxBlobBytes)}` : " (unlimited)"} (${u.blobCount} files)`,
+		);
+		console.log(
+			`Entries:     ${u.entryCount}${l.maxEntries ? ` / ${l.maxEntries.toLocaleString()}` : " (unlimited)"} (${formatBytesCli(u.textBytes)} text)`,
+		);
+		console.log(`Retention:   ${l.retentionDays ? `${l.retentionDays} days` : "Unlimited"}`);
+		console.log(`Poll floor:  ${res.hostedMode ? l.minPollIntervalSec + "s" : "Unlimited"}`);
+		return;
+	}
+
+	if (cmd === "export") {
+		const ctx = resolveContext(flags, { requireOrg: true });
+		const outArg =
+			positional[1] || `nahboard-export-${ctx.org.replace(/[^a-zA-Z0-9_-]/g, "-")}.json`;
+		const res = await apiRequest(
+			ctx.server,
+			ctx.token,
+			`/api/orgs/${encodeURIComponent(ctx.org)}/export`,
+		);
+		const json = JSON.stringify(res, null, 2);
+		if (outArg === "-") {
+			console.log(json);
+			return;
+		}
+		fs.writeFileSync(outArg, `${json}\n`, { mode: 0o600, flag: "wx" });
+		console.log(
+			`Exported org '${ctx.org}' (${(res.entries || []).length} entries, ${(res.blobs || []).length} blobs) → ${outArg}`,
+		);
 		return;
 	}
 
@@ -2544,7 +2726,9 @@ function openUrlInBrowser(url, { browser, chromeProfile } = {}) {
 			: { ok: false, error: res.error?.message || `exit ${res.status}` };
 	}
 	if (process.platform === "win32") {
-		const res = spawnSync("cmd", ["/c", "start", "", url], { stdio: "ignore" });
+		const res = spawnSync("rundll32.exe", ["url.dll,FileProtocolHandler", url], {
+			stdio: "ignore",
+		});
 		return res.status === 0
 			? { ok: true }
 			: { ok: false, error: res.error?.message || `exit ${res.status}` };

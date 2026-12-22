@@ -7,6 +7,10 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Script } from "node:vm";
+import { createApp } from "../src/app.ts";
+import { createR2BlobStore } from "../src/lib/storage.ts";
+import { createNodeSqliteDb, applyMigrationsDir } from "../server/sqlite.mjs";
 import { createNodeServer } from "../server/node.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -423,5 +427,241 @@ describe("Nahboard standalone Node + SQLite server, local blobs, notifiers, and 
 					String(p.text).includes("Got it, continuing deploy."),
 			),
 		);
+
+		// CLI usage & portable JSON export commands work cleanly on Node SQLite.
+		const usageRes = await runCli(["usage", "--json"], { cwd: projectDir, env: cliEnv });
+		assert.equal(usageRes.code, 0, usageRes.stderr);
+		const usageJson = JSON.parse(usageRes.stdout);
+		assert.equal(usageJson.plan.tier, "self_hosted");
+		assert.ok(usageJson.usage.memberCount >= 1);
+
+		const exportPath = path.join(tmpDir, "export.json");
+		const exportRes = await runCli(["export", exportPath], { cwd: projectDir, env: cliEnv });
+		assert.equal(exportRes.code, 0, exportRes.stderr);
+		const exported = JSON.parse(fs.readFileSync(exportPath, "utf8"));
+		assert.equal(exported.schemaVersion, 1);
+		assert.equal(fs.statSync(exportPath).mode & 0o777, 0o600);
+		const repeated = await runCli(["export", exportPath], { cwd: projectDir, env: cliEnv });
+		assert.notEqual(repeated.code, 0);
+		const poisoned = path.join(tmpDir, "different-host");
+		fs.mkdirSync(poisoned);
+		fs.writeFileSync(
+			path.join(poisoned, ".nahboard.yaml"),
+			"server: " + webhookUrl + "\norganization: acme\n",
+		);
+		const denied = await runCli(["usage"], { cwd: poisoned, env: cliEnv });
+		assert.notEqual(denied.code, 0);
+		assert.match(denied.stderr, /credential server/);
+		assert.equal(
+			receivedWebhooks.some((w) => w.path.includes("/usage")),
+			false,
+		);
+		assert.ok(Array.isArray(exported.entries) && exported.entries.length >= 1);
+
+		// Self-hosted clients retain their requested polling cadence.
+		const aliceToken = JSON.parse(signup.stdout).token;
+		const pollRes = await fetch(`${baseUrl}/api/notifications`, {
+			headers: { Authorization: `Bearer ${aliceToken}` },
+		});
+		assert.equal(pollRes.status, 200);
+		assert.equal(pollRes.headers.get("X-Poll-Interval"), null);
+
+		// Device flow works on self-hosted Node server too.
+		const dStart = await fetch(`${baseUrl}/api/auth/device/code`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ clientName: "node-test" }),
+		});
+		assert.equal(dStart.status, 201);
+		const dStartJson = await dStart.json();
+		for (let i = 0; i < 2; i++) {
+			const pending = await fetch(`${baseUrl}/api/auth/device/token`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ deviceCode: dStartJson.deviceCode }),
+			});
+			assert.equal(pending.status, 428);
+		}
+		const dApprove = await fetch(`${baseUrl}/api/auth/device/approve`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${aliceToken}`,
+			},
+			body: JSON.stringify({ userCode: dStartJson.userCode }),
+		});
+		assert.equal(dApprove.status, 200);
+		const dTok = await fetch(`${baseUrl}/api/auth/device/token`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ deviceCode: dStartJson.deviceCode }),
+		});
+		assert.equal(dTok.status, 200);
+		const dTokJson = await dTok.json();
+		assert.match(dTokJson.token, /^nhb_/);
 	});
+});
+
+it("upgrades populated pre-hosted memberships with foreign keys enabled and reruns safely", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nahboard-upgrade-"));
+	const db = createNodeSqliteDb(":memory:");
+	try {
+		const migrations = path.join(repoRoot, "migrations");
+		for (const file of fs.readdirSync(migrations).filter((name) => /^000\d.*\.sql$/.test(name)))
+			fs.copyFileSync(path.join(migrations, file), path.join(dir, file));
+		applyMigrationsDir(db, dir);
+		db.raw.exec(`INSERT INTO users VALUES ('one','one','One','now'),('two','two','Two','now');
+            INSERT INTO organizations(id,owner_user_id,slug,name,created_at) VALUES ('org','one','example','Example','now');
+            INSERT INTO org_members VALUES ('org','one','owner','now'),('org','two','member','now');`);
+		assert.ok(applyMigrationsDir(db, migrations).includes("0011_hosted_integrity.sql"));
+		assert.deepEqual(applyMigrationsDir(db, migrations), []);
+		assert.equal(db.raw.prepare("PRAGMA foreign_keys").get().foreign_keys, 1);
+		assert.equal(db.raw.prepare("SELECT COUNT(*) AS n FROM org_members").get().n, 2);
+		db.raw.exec("UPDATE org_members SET role='admin' WHERE user_id='two'");
+		assert.deepEqual(db.raw.prepare("PRAGMA foreign_key_check").all(), []);
+		assert.throws(
+			() => db.raw.exec("INSERT INTO org_members VALUES ('org','missing','member','now')"),
+			/FOREIGN KEY/,
+		);
+	} finally {
+		db.close();
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("rejects short, long and oversized streams without corrupting the prior blob", async () => {
+	const objects = new Map();
+	const store = {
+		driver: "r2",
+		enabled: true,
+		maxBytes: 10,
+		async putStream(key, stream, contentType, sizeBytes) {
+			objects.set(key, await new Response(stream).text());
+			return { key, contentType, sizeBytes, sha256: "" };
+		},
+		async put() {
+			throw new Error("Unexpected buffered write");
+		},
+		async delete(key) {
+			return objects.delete(key);
+		},
+	};
+	const db = createNodeSqliteDb(":memory:");
+	applyMigrationsDir(db, path.join(repoRoot, "migrations"));
+	try {
+		const app = createApp({
+			db,
+			env: { HOSTED_MODE: "true", SIGNUP_CODE: "fixture" },
+			blobStore: store,
+		});
+		const signup = await app.request("/api/signup", {
+			method: "POST",
+			body: JSON.stringify({ signupCode: "fixture", handle: "stream" }),
+		});
+		const { token } = await signup.json();
+		const headers = { Authorization: "Bearer " + token };
+		const org = await app.request("/api/orgs", {
+			method: "POST",
+			headers,
+			body: JSON.stringify({ name: "streams" }),
+		});
+		assert.equal(org.status, 201);
+		const put = (body, length) =>
+			app.request("/api/orgs/streams/blobs?key=check", {
+				method: "POST",
+				headers: { ...headers, "Content-Length": String(length) },
+				body,
+			});
+		assert.equal((await put("hello", 5)).status, 201);
+		assert.equal((await put("short", 7)).status, 400);
+		assert.equal((await put("long", 2)).status, 400);
+		assert.equal((await put("oversized", 11)).status, 413);
+		assert.deepEqual([...objects.values()], ["hello"]);
+		assert.equal(db.raw.prepare("SELECT size_bytes FROM blobs").get().size_bytes, 5);
+		assert.equal(db.raw.prepare("SELECT COUNT(*) AS n FROM blob_uploads").get().n, 0);
+	} finally {
+		db.close();
+	}
+});
+
+it("leaves unset and false self-hosted modes ungated, including custom storage limits", async () => {
+	for (const mode of [undefined, "false"]) {
+		const db = createNodeSqliteDb(":memory:");
+		applyMigrationsDir(db, path.join(repoRoot, "migrations"));
+		try {
+			const maxBytes = 40 * 1024 * 1024;
+			const store = {
+				enabled: true,
+				driver: "s3",
+				maxBytes,
+				async presignPut() {
+					return "https://storage.example.test/fixture";
+				},
+			};
+			const app = createApp({
+				db,
+				env: {
+					HOSTED_MODE: mode,
+					HOSTED_SIGNUPS_ENABLED: "false",
+					HOSTED_UPLOADS_ENABLED: "false",
+				},
+				blobStore: store,
+				quotaGuard: async () => ({ allowed: false }),
+			});
+			const signup = await app.request("/api/signup", {
+				method: "POST",
+				body: JSON.stringify({ handle: "self" }),
+			});
+			const { token } = await signup.json();
+			const headers = { Authorization: "Bearer " + token };
+			const post = (endpoint, body) =>
+				app.request(endpoint, { method: "POST", headers, body: JSON.stringify(body) });
+			for (const name of ["billing", "second", "third"])
+				assert.equal((await post("/api/orgs", { name })).status, 201);
+			for (let n = 0; n < 4; n++) {
+				const poll = await app.request("/api/notifications", { headers });
+				assert.equal(poll.status, 200);
+				assert.equal(poll.headers.get("X-Poll-Interval"), null);
+				assert.equal(
+					(await post("/api/notifiers", { targetUrl: "http://127.0.0.1/" + n })).status,
+					201,
+				);
+			}
+			assert.equal(
+				(await post("/api/orgs/billing/blobs/presign", { sizeBytes: maxBytes })).status,
+				200,
+			);
+			assert.equal(
+				(
+					await post("/api/orgs/billing/entries", {
+						channel: "general",
+						chatId: "self",
+						body: "x".repeat(70000),
+					})
+				).status,
+				201,
+			);
+			const html = await (await app.request("/")).text();
+			assert.doesNotThrow(() => new Script(html.split("<script>")[1].split("</script>")[0]));
+		} finally {
+			db.close();
+		}
+	}
+});
+
+it("uses the R2 body once and preserves a readable download stream", async () => {
+	const body = new Response("hello").body;
+	const store = createR2BlobStore({
+		async get() {
+			return {
+				size: 5,
+				body,
+				arrayBuffer() {
+					throw new Error("R2 body consumed twice");
+				},
+			};
+		},
+	});
+	const item = await store.get("document");
+	assert.equal(await new Response(item.stream).text(), "hello");
 });

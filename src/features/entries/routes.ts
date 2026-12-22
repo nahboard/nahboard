@@ -14,6 +14,7 @@ import { newId, slugify } from "../../lib/crypto.ts";
 import { buildFtsQuery } from "../../lib/fts.ts";
 import { scanForSecrets } from "../../lib/guardrails.ts";
 import { logEvent } from "../../lib/log.ts";
+import { formatBytes, getOrgPlan, entryQuota, retentionCutoff } from "../../lib/plans.ts";
 import { createNotificationsForEntry } from "../notifications/routes.ts";
 
 export const entryRoutes = new Hono<AppBindings>();
@@ -243,6 +244,12 @@ entryRoutes.get("/api/orgs/:orgRef/recent", requireAuth, async (c) => {
 		}
 	}
 
+	const plan = await getOrgPlan(db, c.env, orgId);
+	if (plan.limits.retentionDays !== null) {
+		const cutoffIso = new Date(Date.now() - plan.limits.retentionDays * 86_400_000).toISOString();
+		whereParts.push("e.created_at >= ?");
+		binds.push(cutoffIso);
+	}
 	if (sinceIso) {
 		whereParts.push("e.created_at >= ?");
 		binds.push(sinceIso);
@@ -287,6 +294,7 @@ entryRoutes.get("/api/orgs/:orgRef/recent", requireAuth, async (c) => {
 			driveUrl: resolved.access.storageUri,
 		},
 		workspace: activeWorkspace,
+		retentionDays: plan.limits.retentionDays,
 		entries: (entriesRes.results ?? []).map((r) => formatEntrySummary(r, orgSlug, true)),
 	});
 });
@@ -362,6 +370,12 @@ entryRoutes.get("/api/orgs/:orgRef/search", requireAuth, async (c) => {
 		}
 	}
 
+	const plan = await getOrgPlan(db, c.env, orgId);
+	if (plan.limits.retentionDays !== null) {
+		const cutoffIso = new Date(Date.now() - plan.limits.retentionDays * 86_400_000).toISOString();
+		extraWhere.push("e.created_at >= ?");
+		binds.push(cutoffIso);
+	}
 	if (kind && kind !== "all" && VALID_KINDS.has(kind)) {
 		extraWhere.push("e.kind = ?");
 		binds.push(kind);
@@ -411,6 +425,7 @@ entryRoutes.get("/api/orgs/:orgRef/search", requireAuth, async (c) => {
 	return c.json({
 		query: rawQuery,
 		ftsQuery,
+		retentionDays: plan.limits.retentionDays,
 		hits: (rows.results ?? []).map((r) => {
 			const metadata = parseMetadata(r.metadata_json);
 			const sender = buildSender(r.chat_id, r.app_name, r.device_name, r.author_handle);
@@ -458,6 +473,7 @@ entryRoutes.get("/api/orgs/:orgRef/entries/:entryId", requireAuth, async (c) => 
 	const orgId = resolved.access.orgId;
 	const orgSlug = resolved.access.orgSlug;
 	const entryId = c.req.param("entryId");
+	const cutoff = retentionCutoff((await getOrgPlan(db, c.env, orgId)).limits);
 
 	const offset = Math.max(Number(c.req.query("offset") ?? 0) || 0, 0);
 	const limit = Math.min(Math.max(Number(c.req.query("limit") ?? 8000) || 8000, 200), 40000);
@@ -475,9 +491,9 @@ entryRoutes.get("/api/orgs/:orgRef/entries/:entryId", requireAuth, async (c) => 
 		JOIN channels ch ON ch.id = e.channel_id
 		LEFT JOIN workspaces w ON w.id = e.workspace_id
 		LEFT JOIN users u ON u.id = e.author_user_id
-		WHERE e.id = ? AND e.org_id = ?`,
+		WHERE e.id = ? AND e.org_id = ? AND e.created_at>=?`,
 		)
-		.bind(entryId, orgId)
+		.bind(entryId, orgId, cutoff)
 		.first<EntryRecord>();
 
 	if (!row || row.status === "deleted") {
@@ -497,10 +513,10 @@ entryRoutes.get("/api/orgs/:orgRef/entries/:entryId", requireAuth, async (c) => 
 		JOIN channels ch ON ch.id = e.channel_id
 		LEFT JOIN workspaces w ON w.id = e.workspace_id
 		LEFT JOIN users u ON u.id = e.author_user_id
-		WHERE e.thread_id = ? AND e.org_id = ? AND e.status != 'deleted'
+		WHERE e.thread_id = ? AND e.org_id = ? AND e.status != 'deleted' AND e.created_at>=?
 		ORDER BY e.created_at ASC`,
 		)
-		.bind(entryId, orgId)
+		.bind(entryId, orgId, cutoff)
 		.all<EntryRecord>();
 
 	const totalChars = row.body.length;
@@ -598,6 +614,19 @@ entryRoutes.post("/api/orgs/:orgRef/entries", requireAuth, async (c) => {
 		return c.json({ error: "body is required" }, 400);
 	}
 
+	const plan = await getOrgPlan(db, c.env, orgId);
+	const bodyBytes = new TextEncoder().encode(bodyText).byteLength;
+	const maxBodyBytes =
+		kind === "snippet" ? plan.limits.maxSnippetBytes : plan.limits.maxMessageBytes;
+	if (maxBodyBytes !== null && bodyBytes > maxBodyBytes) {
+		return c.json(
+			{
+				error: `${kind === "snippet" ? "Snippet" : "Message"} body exceeds max size of ${formatBytes(maxBodyBytes)} on the ${plan.limits.label} plan`,
+				maxBytes: maxBodyBytes,
+			},
+			413,
+		);
+	}
 	let workspaceId: string | null = null;
 	let workspaceSlug: string | null = null;
 	let workspaceName: string | null = null;
@@ -613,9 +642,9 @@ entryRoutes.post("/api/orgs/:orgRef/entries", requireAuth, async (c) => {
 			FROM entries e
 			JOIN channels ch ON ch.id = e.channel_id
 			LEFT JOIN workspaces w ON w.id = e.workspace_id
-			WHERE e.id = ? AND e.org_id = ? AND e.status != 'deleted'`,
+			WHERE e.id = ? AND e.org_id = ? AND e.status != 'deleted' AND e.created_at>=?`,
 			)
-			.bind(threadId, orgId)
+			.bind(threadId, orgId, retentionCutoff(plan.limits))
 			.first<{
 				id: string;
 				workspace_id: string | null;
@@ -679,14 +708,13 @@ entryRoutes.post("/api/orgs/:orgRef/entries", requireAuth, async (c) => {
 	const attachmentsText = formatAttachmentsSearchText(attachments);
 	const searchableAttachmentsText = [noteText, attachmentsText].filter(Boolean).join("\n");
 
-	const findings = scanForSecrets(`${title}\n${noteText}\n${bodyText}\n${attachmentsText}`);
+	const findings = scanForSecrets(JSON.stringify(input));
 	if (findings.length > 0) {
 		logEvent("warn", "entry.blocked_secret", {
 			orgId,
 			workspaceId,
 			channelId,
 			userId: auth.userId,
-			chatId,
 			findingCount: findings.length,
 			rules: findings.map((f) => f.rule),
 		});
@@ -712,11 +740,28 @@ entryRoutes.post("/api/orgs/:orgRef/entries", requireAuth, async (c) => {
 	const now = new Date().toISOString();
 	const entryId = newId("ent");
 
-	await db
+	const meta = JSON.stringify(metadata);
+	const quota = entryQuota(plan.limits, orgId, [title, bodyText, searchableAttachmentsText, meta]);
+	const guard = c.get("quotaGuard");
+	if (guard) {
+		const check = await guard({
+			action: "entry.create",
+			orgId: orgId,
+			userId: auth.userId,
+			env: c.env,
+			sizeBytes: quota.sizeBytes,
+		});
+		if (!check.allowed)
+			return c.json(
+				{ error: check.error ?? "Quota exceeded", code: check.code },
+				check.status ?? 402,
+			);
+	}
+	const inserted = await db
 		.prepare(
 			`INSERT INTO entries
 			(id, org_id, workspace_id, channel_id, thread_id, kind, author_user_id, chat_id, app_name, device_name, title, body, attachments_text, status, metadata_json, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, ?, ?)`,
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, ?, ? ${quota.where}`,
 		)
 		.bind(
 			entryId,
@@ -732,11 +777,17 @@ entryRoutes.post("/api/orgs/:orgRef/entries", requireAuth, async (c) => {
 			title,
 			bodyText,
 			searchableAttachmentsText,
-			JSON.stringify(metadata),
+			meta,
 			now,
 			now,
+			...quota.binds,
 		)
 		.run();
+	if (!inserted.meta.changes)
+		return c.json(
+			{ error: "Organization entry or text limit reached", code: "QUOTA_EXCEEDED" },
+			402,
+		);
 
 	const location = formatLocation(orgSlug, workspaceSlug, channelSlug);
 

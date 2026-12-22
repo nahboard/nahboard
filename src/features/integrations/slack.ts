@@ -5,6 +5,7 @@ import { newId } from "../../lib/crypto.ts";
 import type { DbClient, DbPreparedStatement } from "../../lib/db.ts";
 import { scanForSecrets } from "../../lib/guardrails.ts";
 import { logEvent } from "../../lib/log.ts";
+import { getOrgPlan } from "../../lib/plans.ts";
 import {
 	autoMapSlackUsers,
 	buildSlackAppManifest,
@@ -306,6 +307,8 @@ slackIntegrationRoutes.post(
 			return c.json({ error: "Only organization owners can generate a Slack manifest" }, 403);
 		}
 
+		if (!(await getOrgPlan(db, c.env, resolved.access.orgId)).limits.features.slackBridge)
+			return c.json({ error: "Slack requires Pro or Team" }, 402);
 		const input = await c.req.json<ManifestRequestBody>().catch(() => ({}) as ManifestRequestBody);
 		const reqOrigin = new URL(c.req.url).origin;
 		const serverUrl = (input.serverUrl ?? "").trim().replace(/\/+$/, "") || reqOrigin;
@@ -355,6 +358,8 @@ slackIntegrationRoutes.get("/api/orgs/:orgRef/integrations/slack/users", require
 		return c.json({ error: "Only organization owners can list Slack workspace users" }, 403);
 	}
 
+	if (!(await getOrgPlan(db, c.env, resolved.access.orgId)).limits.features.slackBridge)
+		return c.json({ error: "Slack requires Pro or Team" }, 402);
 	const cfg = await loadOrgSlackApp(db, resolved.access.orgId);
 	if (!cfg || isSetupPlaceholder(cfg)) {
 		return c.json({ error: "Slack App is not configured for this organization" }, 404);
@@ -376,6 +381,19 @@ slackIntegrationRoutes.put("/api/orgs/:orgRef/integrations/slack", requireAuth, 
 	}
 	if (resolved.access.role !== "owner") {
 		return c.json({ error: "Only organization owners can configure Slack integrations" }, 403);
+	}
+
+	const plan = await getOrgPlan(db, c.env, resolved.access.orgId);
+	if (!plan.limits.features.slackBridge) {
+		return c.json(
+			{
+				error:
+					"Managed two-way Slack App integration requires the Pro or Team plan in hosted mode.",
+				code: "FEATURE_REQUIRED",
+				feature: "slackBridge",
+			},
+			402,
+		);
 	}
 
 	const input = await c.req.json<PutSlackConfigBody>().catch(() => ({}) as PutSlackConfigBody);
@@ -592,6 +610,8 @@ slackIntegrationRoutes.post("/api/integrations/slack/events", async (c) => {
 	if (!cfg) {
 		return c.json({ error: "Invalid Slack signature" }, 401);
 	}
+	if (!(await getOrgPlan(db, c.env, cfg.org_id)).limits.features.slackBridge)
+		return c.json({ ok: true, ignored: "unavailable" });
 
 	if (payload.type === "url_verification") {
 		return c.json({ challenge: payload.challenge ?? "" });
@@ -778,6 +798,8 @@ slackIntegrationRoutes.post("/api/integrations/slack/interactions", async (c) =>
 	if (!cfg) {
 		return c.json({ error: "Invalid Slack signature" }, 401);
 	}
+	if (!(await getOrgPlan(db, c.env, cfg.org_id)).limits.features.slackBridge)
+		return c.json({ ok: true, ignored: "unavailable" });
 
 	const action = payload.actions?.find((a) => a.action_id === "nahboard_resolve_ping");
 	const pingId = action?.value?.trim();

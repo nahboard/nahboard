@@ -38,6 +38,9 @@ export function createNodeSqliteDb(filePath) {
 			return { results: rows, meta: {} };
 		}
 		async run() {
+			return this.runSync();
+		}
+		runSync() {
 			const stmt = sqlite.prepare(this.query);
 			const info = stmt.run(...this.params);
 			return {
@@ -57,7 +60,8 @@ export function createNodeSqliteDb(filePath) {
 			try {
 				const out = [];
 				for (const stmt of statements) {
-					out.push(await stmt.run());
+					// Never yield a connection while its transaction is open.
+					out.push(stmt.runSync());
 				}
 				sqlite.exec("COMMIT");
 				return out;

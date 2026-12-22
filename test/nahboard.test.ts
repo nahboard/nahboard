@@ -9,15 +9,25 @@ import pushSql from "../migrations/0006_human_pings_and_push.sql?raw";
 import pagerSql from "../migrations/0007_blocker_pager.sql?raw";
 import generalizeSql from "../migrations/0008_generalize_storage_and_notifiers.sql?raw";
 import slackAppSql from "../migrations/0009_slack_app.sql?raw";
+import integritySql from "../migrations/0011_hosted_integrity.sql?raw";
+import hostedCloudSql from "../migrations/0010_hosted_cloud.sql?raw";
+import { safeRedirect } from "../src/features/auth/routes.ts";
+import { provisionOAuthUser } from "../src/lib/oauth.ts";
+import { createApp } from "../src/app.ts";
 import { splitSqlStatements } from "../src/lib/db.ts";
-import { formatNotifierRequest } from "../src/lib/notifiers.ts";
+import { formatNotifierRequest, isSafeNotifierUrl } from "../src/lib/notifiers.ts";
 import {
 	autoMapSlackUsers,
 	buildSlackPingBlocks,
 	signSlackRequest,
 	verifySlackSignature,
 } from "../src/lib/slack.ts";
-import { sanitizeBlobKey, signS3Request } from "../src/lib/storage.ts";
+import {
+	presignS3Url,
+	sanitizeBlobKey,
+	signS3Request,
+	type BlobStore,
+} from "../src/lib/storage.ts";
 
 async function req(
 	path: string,
@@ -60,6 +70,8 @@ beforeAll(async () => {
 		pagerSql,
 		generalizeSql,
 		slackAppSql,
+		hostedCloudSql,
+		integritySql,
 	]) {
 		for (const stmt of splitSqlStatements(migration)) {
 			await env.DB.prepare(stmt).run();
@@ -391,6 +403,19 @@ describe("Nahboard: Organizations -> Workspaces -> Channels + D1 FTS5", () => {
 			},
 		});
 		expect(secretBlocked.status).toBe(422);
+		const secretInSource = await req(`/api/orgs/${orgSlug}/entries`, {
+			method: "POST",
+			token: aliceToken,
+			body: { channel: "general", chatId: "test", body: "safe text", source: aliceToken },
+		});
+		expect(secretInSource.status).toBe(422);
+		expect(JSON.stringify(secretInSource.data)).not.toContain(aliceToken);
+		const secretInParticipants = await req(`/api/ingest/${alphaWsId}/snippet`, {
+			method: "POST",
+			headers: { "X-Board-Ingest-Token": alphaIngestSecret },
+			body: { snippet: "safe text", participants: [alphaIngestSecret] },
+		});
+		expect(secretInParticipants.status).toBe(422);
 
 		// Generalized artifact:// attachment indexing + legacy gdrive:// preservation + clean delete wipe.
 		const attachPost = await req(`/api/orgs/${orgSlug}/entries`, {
@@ -1099,5 +1124,960 @@ describe("Nahboard: Organizations -> Workspaces -> Channels + D1 FTS5", () => {
 		const afterResolve = await req(`/api/pings/${pingId}`, { token: bobToken });
 		expect(afterResolve.status).toBe(200);
 		expect((afterResolve.data as { ping: { status: string } }).ping.status).toBe("resolved");
+	});
+});
+
+describe("Hosted Cloud mode: quotas, OAuth device flow, Stripe billing, SSRF, export", () => {
+	const stripeSecret = "whsec_test_placeholder_0000000000000000";
+	const memBlobs = new Map<string, { body: Uint8Array; contentType: string }>();
+
+	const mockBlobStore: BlobStore = {
+		driver: "s3",
+		enabled: true,
+		maxBytes: 25 * 1024 * 1024,
+		supportsPresign: true,
+		async put(key, data, contentType) {
+			memBlobs.set(key, { body: data, contentType });
+			return { key, sizeBytes: data.byteLength, contentType, sha256: "abc123" };
+		},
+		async get(key) {
+			const hit = memBlobs.get(key);
+			if (!hit) return null;
+			return { key, body: hit.body, contentType: hit.contentType, sizeBytes: hit.body.byteLength };
+		},
+		async delete(key) {
+			return memBlobs.delete(key);
+		},
+		async presignPut(key, contentType, expiresSec, sizeBytes) {
+			return presignS3Url({
+				method: "PUT",
+				key,
+				contentType,
+				sizeBytes,
+				expiresSec,
+				config: {
+					endpoint: "https://r2.example.invalid",
+					bucket: "nahboard-test",
+					region: "auto",
+					accessKeyId: "AKIAFAKEKEY000000000",
+					secretAccessKey: "fake-secret-access-key-000000000000",
+					forcePathStyle: true,
+					maxBytes: 25 * 1024 * 1024,
+				},
+			});
+		},
+		async presignGet(key, expiresSec = 300) {
+			return presignS3Url({
+				method: "GET",
+				key,
+				expiresSec,
+				config: {
+					endpoint: "https://r2.example.invalid",
+					bucket: "nahboard-test",
+					region: "auto",
+					accessKeyId: "AKIAFAKEKEY000000000",
+					secretAccessKey: "fake-secret-access-key-000000000000",
+					forcePathStyle: true,
+					maxBytes: 25 * 1024 * 1024,
+				},
+			});
+		},
+	};
+
+	const hostedApp = createApp({
+		db: env.DB,
+		blobStore: mockBlobStore,
+		env: {
+			HOSTED_MODE: "true",
+			APP_BASE_URL: "https://cloud.nahboard.test",
+			GITHUB_CLIENT_ID: "gh_client_test",
+			GITHUB_CLIENT_SECRET: "gh_secret_test",
+			GOOGLE_CLIENT_ID: "g_client_test",
+			GOOGLE_CLIENT_SECRET: "g_secret_test",
+			EMAIL_WEBHOOK_URL: "https://mailer.example.test/send",
+			STRIPE_SECRET_KEY: "sk_test_fake_000000",
+			STRIPE_WEBHOOK_SECRET: stripeSecret,
+			STRIPE_PRICE_PRO_MONTHLY: "price_pro_mo",
+			STRIPE_PRICE_TEAM_MONTHLY: "price_team_mo",
+			STRIPE_PRICE_TEAM_SEAT_MONTHLY: "price_seat_mo",
+			STRIPE_PRICE_STORAGE_50GB: "price_storage_50gb",
+		},
+	});
+
+	async function hreq(
+		path: string,
+		options: {
+			method?: string;
+			token?: string;
+			cookie?: string;
+			headers?: Record<string, string>;
+			body?: unknown;
+		} = {},
+	) {
+		const headers: Record<string, string> = { ...options.headers };
+		if (options.token) headers.Authorization = `Bearer ${options.token}`;
+		if (options.cookie) headers.Cookie = options.cookie;
+		let body: BodyInit | undefined;
+		if (options.body instanceof Uint8Array) {
+			body = options.body;
+		} else if (typeof options.body === "string") {
+			body = options.body;
+		} else if (options.body !== undefined) {
+			headers["Content-Type"] = headers["Content-Type"] ?? "application/json";
+			body = JSON.stringify(options.body);
+		}
+		const res = await hostedApp.fetch(
+			new Request(`https://cloud.nahboard.test${path}`, {
+				method: options.method ?? "GET",
+				headers,
+				body,
+			}),
+		);
+		const contentType = res.headers.get("Content-Type") ?? "";
+		const data = contentType.includes("application/json") ? await res.json() : await res.text();
+		return { status: res.status, headers: res.headers, data };
+	}
+
+	async function signStripe(payload: string, tsSec: number): Promise<string> {
+		const key = await crypto.subtle.importKey(
+			"raw",
+			new TextEncoder().encode(stripeSecret),
+			{ name: "HMAC", hash: "SHA-256" },
+			false,
+			["sign"],
+		);
+		const sig = await crypto.subtle.sign(
+			"HMAC",
+			key,
+			new TextEncoder().encode(`${tsSec}.${payload}`),
+		);
+		const hex = [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+		return `t=${tsSec},v1=${hex}`;
+	}
+
+	it("validates SSRF protections and blocks anonymous signup in hosted mode", async () => {
+		expect(isSafeNotifierUrl("http://127.0.0.1:8080/hook", { allowPrivate: false }).ok).toBe(false);
+		expect(isSafeNotifierUrl("https://169.254.169.254/latest", { allowPrivate: false }).ok).toBe(
+			false,
+		);
+		expect(isSafeNotifierUrl("https://10.0.0.5/hook", { allowPrivate: false }).ok).toBe(false);
+		expect(
+			isSafeNotifierUrl("https://hooks.slack.com/services/T/B/X", { allowPrivate: false }).ok,
+		).toBe(true);
+		expect(isSafeNotifierUrl("http://127.0.0.1:8080/hook", { allowPrivate: true }).ok).toBe(true);
+
+		const anon = await hreq("/api/signup", {
+			method: "POST",
+			body: { handle: "botuser", displayName: "Bot" },
+		});
+		expect(anon.status).toBe(403);
+		expect((anon.data as { code: string }).code).toBe("OAUTH_REQUIRED");
+
+		const providers = await hreq("/api/auth/providers");
+		expect(providers.status).toBe(200);
+		expect(providers.data).toMatchObject({
+			hostedMode: true,
+			github: true,
+			google: true,
+			magicLink: true,
+			deviceFlow: true,
+			openSignup: false,
+		});
+	});
+
+	it("requires HTTPS for hosted sign-in outside local development", async () => {
+		const app = createApp({ db: env.DB, env: { HOSTED_MODE: "true" } });
+		const start = (host: string) =>
+			app.fetch(
+				new Request("http://" + host + "/api/auth/device/code", { method: "POST", body: "{}" }),
+			);
+		expect((await start("cloud.nahboard.test")).status).toBe(503);
+		expect((await start("localhost")).status).toBe(201);
+	});
+
+	it("runs RFC 8628 device flow, enforces Free quotas, handles Stripe upgrades, and exports orgs", async () => {
+		let checkoutRef = "";
+		const origFetch = globalThis.fetch;
+		globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url =
+				typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("github.com/login/oauth/access_token")) {
+				return new Response(JSON.stringify({ access_token: "gho_fake_token" }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+			if (url.endsWith("api.github.com/user")) {
+				return new Response(
+					JSON.stringify({ id: 9001, login: "octo", name: "Octo Dev", email: "octo@example.com" }),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			if (url.endsWith("api.github.com/user/emails")) {
+				return new Response(
+					JSON.stringify([{ email: "octo@example.com", primary: true, verified: true }]),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			if (url.endsWith("api.github.com/user/orgs")) {
+				return new Response(JSON.stringify([{ login: "acme-gh" }]), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+			if (url.includes("mailer.example.test")) {
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			}
+			if (url.includes("api.stripe.com/v1/checkout/sessions")) {
+				checkoutRef =
+					new URLSearchParams(init?.body as string).get(
+						"subscription_data[metadata][nahboard_checkout]",
+					) ?? "";
+				return new Response(
+					JSON.stringify({ id: "cs_test_123", url: "https://checkout.stripe.test/cs_test_123" }),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			return origFetch(input, init);
+		}) as typeof fetch;
+
+		try {
+			// 1. CLI Device Flow + GitHub OAuth provisions a personal org and requires separate approval.
+			const devStart = await hreq("/api/auth/device/code", {
+				method: "POST",
+				body: { clientName: "test-cli" },
+			});
+			expect(devStart.status).toBe(201);
+			const { deviceCode, userCode } = devStart.data as { deviceCode: string; userCode: string };
+			expect(userCode).toMatch(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+
+			const pending = await hreq("/api/auth/device/token", {
+				method: "POST",
+				body: { deviceCode },
+			});
+			expect(pending.status).toBe(428);
+
+			const ghStart = await hreq(`/api/auth/github/start?userCode=${encodeURIComponent(userCode)}`);
+			expect(ghStart.status).toBe(302);
+			const loc = new URL(ghStart.headers.get("Location") || "");
+			const state = loc.searchParams.get("state") || "";
+			expect(state.length).toBeGreaterThan(8);
+
+			const callback =
+				"/api/auth/github/callback?code=fake_code&state=" + encodeURIComponent(state);
+			const flowCookie = (ghStart.headers.get("Set-Cookie") || "").split(";")[0];
+			expect((await hreq(callback)).status).toBe(400);
+			const ghCb = await hreq(callback, { cookie: flowCookie });
+			expect(ghCb.status).toBe(302);
+			expect(ghCb.headers.get("Location")).toBe("/device?code=" + userCode);
+			expect((await hreq(callback, { cookie: flowCookie })).status).toBe(400);
+			const sessionCookie = (ghCb.headers.get("Set-Cookie") || "").split(";")[0];
+			for (const flag of ["__Host-nahboard_session=", "HttpOnly", "SameSite=Lax", "Secure"])
+				expect(ghCb.headers.get("Set-Cookie")).toContain(flag);
+			const tooFast = await hreq("/api/auth/device/token", {
+				method: "POST",
+				body: { deviceCode },
+			});
+			expect(tooFast.status).toBe(429);
+			expect(tooFast.headers.get("Retry-After")).toBe("5");
+			expect(tooFast.data).toMatchObject({ error: "slow_down" });
+			const page = await hreq("/device?code=" + userCode, { cookie: sessionCookie });
+			expect(String(page.data)).not.toContain(deviceCode);
+			expect(String(page.data)).toContain("Approve CLI Login");
+			const approval = { method: "POST", cookie: sessionCookie, body: { userCode } };
+			expect((await hreq("/api/auth/device/approve", approval)).status).toBe(403);
+			expect(
+				(
+					await hreq("/api/auth/device/approve", {
+						...approval,
+						headers: { Origin: "https://evil.test" },
+					})
+				).status,
+			).toBe(403);
+			const approved = await Promise.all(
+				[1, 2].map(() =>
+					hreq("/api/auth/device/approve", {
+						...approval,
+						headers: { Origin: "https://cloud.nahboard.test" },
+					}),
+				),
+			);
+			expect(approved.map((r) => r.status).sort((a, b) => a - b)).toEqual([200, 410]);
+
+			// Session cookie authenticates /api/me directly.
+			const meViaCookie = await hreq("/api/me", { cookie: sessionCookie });
+			expect(meViaCookie.status).toBe(200);
+			expect((meViaCookie.data as { user: { handle: string } }).user.handle).toBe("octo");
+
+			// Device token poll returns single-use API token, second poll fails (consumed).
+			const polls = await Promise.all(
+				[1, 2].map(() => hreq("/api/auth/device/token", { method: "POST", body: { deviceCode } })),
+			);
+			expect(polls.map((r) => r.status).sort((a, b) => a - b)).toEqual([200, 410]);
+			const tokRes = polls.find((r) => r.status === 200)!;
+			expect(tokRes.status).toBe(200);
+			const octoToken = (tokRes.data as { token: string; defaultOrgSlug: string }).token;
+			const orgSlug = (tokRes.data as { defaultOrgSlug: string }).defaultOrgSlug;
+			expect(octoToken).toMatch(/^nhb_/);
+			expect(orgSlug).toBe("octo");
+
+			const replay = await hreq("/api/auth/device/token", {
+				method: "POST",
+				body: { deviceCode },
+			});
+			expect(replay.status).toBe(410);
+
+			// 2. Reserved slug & max 2 owned free orgs.
+			const reserved = await hreq("/api/orgs", {
+				method: "POST",
+				token: octoToken,
+				body: { name: "Billing", slug: "billing" },
+			});
+			expect(reserved.status).toBe(400);
+
+			const secondOrg = await hreq("/api/orgs", {
+				method: "POST",
+				token: octoToken,
+				body: { name: "Octo Side", slug: "octo-side" },
+			});
+			expect(secondOrg.status).toBe(201);
+
+			const thirdOrg = await hreq("/api/orgs", {
+				method: "POST",
+				token: octoToken,
+				body: { name: "Octo Third", slug: "octo-third" },
+			});
+			expect(thirdOrg.status).toBe(402);
+
+			// 3. Free tier caps: 60s poll floor, SSRF block, 3-human cap, Slack/APNs/audit gated, blob cap & presign.
+			const pollFree = await hreq("/api/notifications", { token: octoToken });
+			expect(pollFree.status).toBe(200);
+			expect(pollFree.headers.get("X-Poll-Interval")).toBe("60");
+
+			const ssrf = await hreq("/api/notifiers", {
+				method: "POST",
+				token: octoToken,
+				body: { kind: "webhook", targetUrl: "http://127.0.0.1:9000/bad" },
+			});
+			expect(ssrf.status).toBe(400);
+
+			const slackFree = await hreq(`/api/orgs/${orgSlug}/integrations/slack`, {
+				method: "PUT",
+				token: octoToken,
+				body: { botToken: "xoxb-fake", signingSecret: "fake-secret" },
+			});
+			expect(slackFree.status).toBe(402);
+
+			const apnsFree = await hreq("/api/push/devices", {
+				method: "POST",
+				token: octoToken,
+				body: {
+					deviceToken: "a".repeat(64),
+					environment: "sandbox",
+					bundleId: "com.nahboard.app",
+				},
+			});
+			expect(apnsFree.status).toBe(402);
+
+			const auditFree = await hreq(`/api/orgs/${orgSlug}/audit`, { token: octoToken });
+			expect(auditFree.status).toBe(402);
+
+			// 10 MiB max single file on Free; small upload tracked in blobs table; presign returns signed URL.
+			const smallUpload = await hreq(`/api/orgs/${orgSlug}/blobs?name=spec.txt&key=docs/spec.txt`, {
+				method: "POST",
+				token: octoToken,
+				headers: { "Content-Type": "text/plain" },
+				body: "hello hosted cloud",
+			});
+			expect(smallUpload.status).toBe(201);
+
+			const presign = await hreq(`/api/orgs/${orgSlug}/blobs/presign`, {
+				method: "POST",
+				token: octoToken,
+				body: { name: "big.png", contentType: "image/png", sizeBytes: 1024 },
+			});
+			expect(presign.status).toBe(200);
+			expect(String((presign.data as { uploadUrl: string }).uploadUrl)).toContain(
+				"X-Amz-Signature=",
+			);
+
+			const tooBig = await hreq(`/api/orgs/${orgSlug}/blobs/presign`, {
+				method: "POST",
+				token: octoToken,
+				body: {
+					name: "huge.bin",
+					contentType: "application/octet-stream",
+					sizeBytes: 11 * 1024 * 1024,
+				},
+			});
+			expect(tooBig.status).toBe(413);
+
+			const usage = await hreq(`/api/orgs/${orgSlug}/usage`, { token: octoToken });
+			expect(usage.status).toBe(200);
+			expect(
+				(usage.data as { usage: { blobCount: number; blobBytes: number } }).usage.blobCount,
+			).toBe(1);
+			expect(
+				(usage.data as { limits: { maxHumans: number; maxBlobBytes: number } }).limits.maxHumans,
+			).toBe(3);
+			expect((usage.data as { limits: { maxBlobBytes: number } }).limits.maxBlobBytes).toBe(
+				5 * 1024 * 1024 * 1024,
+			);
+
+			// Delete frees quota.
+			const delBlob = await hreq(`/api/orgs/${orgSlug}/blobs/docs/spec.txt`, {
+				method: "DELETE",
+				token: octoToken,
+			});
+			expect(delBlob.status).toBe(200);
+			const usageAfterDel = await hreq(`/api/orgs/${orgSlug}/usage`, { token: octoToken });
+			expect((usageAfterDel.data as { usage: { blobBytes: number } }).usage.blobBytes).toBe(0);
+
+			// 3-human invite limit on Free: invite 3 more users -> 2 succeed, 4th human gets 402.
+			const invRes = await hreq(`/api/orgs/${orgSlug}/invites`, {
+				method: "POST",
+				token: octoToken,
+			});
+			expect(invRes.status).toBe(201);
+			const invCode = (invRes.data as { code: string }).code;
+
+			async function makeHostedUser(handle: string): Promise<string> {
+				const uid = `usr_hc_${handle}`;
+				const raw = `nhb_${handle}_${"0".repeat(40)}`;
+				const hashBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw));
+				const hash = [...new Uint8Array(hashBuf)]
+					.map((b) => b.toString(16).padStart(2, "0"))
+					.join("");
+				const now = new Date().toISOString();
+				await env.DB.prepare(
+					"INSERT INTO users (id, handle, display_name, created_at) VALUES (?, ?, ?, ?)",
+				)
+					.bind(uid, handle, handle, now)
+					.run();
+				await env.DB.prepare(
+					"INSERT INTO api_tokens (id, user_id, org_id, label, token_hash, created_at) VALUES (?, ?, NULL, 'cli', ?, ?)",
+				)
+					.bind(`tok_hc_${handle}`, uid, hash, now)
+					.run();
+				return raw;
+			}
+
+			const u2 = await makeHostedUser("m2");
+			const u3 = await makeHostedUser("m3");
+			const u4 = await makeHostedUser("m4");
+			expect(
+				(await hreq(`/api/invites/${invCode}/accept`, { method: "POST", token: u2 })).status,
+			).toBe(200);
+			expect(
+				(await hreq(`/api/invites/${invCode}/accept`, { method: "POST", token: u3 })).status,
+			).toBe(200);
+			const blocked4th = await hreq(`/api/invites/${invCode}/accept`, {
+				method: "POST",
+				token: u4,
+			});
+			expect(blocked4th.status).toBe(402);
+
+			// 4. Stripe Checkout + Webhook upgrade to Team unlocks 5+ humans, audit logs, 5s poll floor, & GitHub org auto-join.
+			const checkout = await hreq(`/api/orgs/${orgSlug}/billing/checkout`, {
+				method: "POST",
+				token: octoToken,
+				body: { tier: "team", interval: "monthly" },
+			});
+			expect(checkout.status).toBe(200);
+			expect((checkout.data as { url: string }).url).toContain("checkout.stripe.test");
+
+			const orgId = (
+				(await hreq(`/api/orgs/${orgSlug}`, { token: octoToken })).data as { org: { id: string } }
+			).org.id;
+
+			const badHook = await hreq("/api/webhooks/stripe", {
+				method: "POST",
+				headers: { "Stripe-Signature": "t=1,v1=deadbeef" },
+				body: JSON.stringify({ id: "evt_bad", type: "customer.subscription.updated" }),
+			});
+			expect(badHook.status).toBe(401);
+
+			const subPayload = JSON.stringify({
+				id: "evt_team_upgrade_1",
+				created: Math.floor(Date.now() / 1000),
+				type: "customer.subscription.updated",
+				data: {
+					object: {
+						id: "sub_team_1",
+						customer: "cus_team_1",
+						status: "active",
+						metadata: { org_id: orgId, plan_tier: "team", nahboard_checkout: checkoutRef },
+						items: {
+							data: [
+								{ price: { id: "price_team_mo" }, quantity: 1 },
+								{ price: { id: "price_storage_50gb" }, quantity: 1 },
+							],
+						},
+					},
+				},
+			});
+			const nowSec = Math.floor(Date.now() / 1000);
+			const sig = await signStripe(subPayload, nowSec);
+			const okHook = await hreq("/api/webhooks/stripe", {
+				method: "POST",
+				headers: { "Stripe-Signature": sig },
+				body: subPayload,
+			});
+			expect(okHook.status).toBe(200);
+
+			// Idempotent replay.
+			const dupHook = await hreq("/api/webhooks/stripe", {
+				method: "POST",
+				headers: { "Stripe-Signature": sig },
+				body: subPayload,
+			});
+			expect(dupHook.status).toBe(200);
+			expect((dupHook.data as { duplicate?: boolean }).duplicate).toBe(true);
+
+			// Team unlocked: 4th human can join, poll floor is 5s, +50GB storage add-on applied, audit log readable, export works.
+			expect(
+				(await hreq(`/api/invites/${invCode}/accept`, { method: "POST", token: u4 })).status,
+			).toBe(200);
+			const pollTeam = await hreq("/api/notifications", { token: octoToken });
+			expect(pollTeam.headers.get("X-Poll-Interval")).toBe("5");
+
+			const usageTeam = await hreq(`/api/orgs/${orgSlug}/usage`, { token: octoToken });
+			expect((usageTeam.data as { plan: { tier: string } }).plan.tier).toBe("team");
+			expect((usageTeam.data as { limits: { maxBlobBytes: number } }).limits.maxBlobBytes).toBe(
+				150 * 1024 * 1024 * 1024,
+			);
+
+			const audit = await hreq(`/api/orgs/${orgSlug}/audit`, { token: octoToken });
+			expect(audit.status).toBe(200);
+			expect((audit.data as { events: unknown[] }).events.length).toBeGreaterThanOrEqual(2);
+
+			const exp = await hreq(`/api/orgs/${orgSlug}/export`, { token: octoToken });
+			expect(exp.status).toBe(200);
+			expect((exp.data as { org: { slug: string } }).org.slug).toBe(orgSlug);
+
+			// Magic link endpoint works.
+			const ml = await hreq("/api/auth/magic-link", {
+				method: "POST",
+				body: { email: "newdev@example.com" },
+			});
+			expect(ml.status).toBe(200);
+			expect((ml.data as { sent: boolean }).sent).toBe(true);
+		} finally {
+			globalThis.fetch = origFetch;
+		}
+	});
+
+	async function fixture(handle: string) {
+		const signup = await req("/api/signup", {
+			method: "POST",
+			body: { handle, signupCode: (env as unknown as { SIGNUP_CODE?: string }).SIGNUP_CODE },
+		});
+		expect(signup.status).toBe(201);
+		const { token, user } = signup.data as { token: string; user: { id: string } };
+		const created = await hreq("/api/orgs", { method: "POST", token, body: { name: handle } });
+		expect(created.status).toBe(201);
+		const { org } = created.data as { org: { id: string; slug: string } };
+		return { token, user, org, path: "/api/orgs/" + org.slug };
+	}
+
+	it("keeps device secrets out of browser pages and prevents scoped account changes", async () => {
+		const { token, path, org, user } = await fixture("accesscheck");
+		const scoped = (await hreq("/api/tokens", { method: "POST", token, body: { org: org.id } }))
+			.data as { token: string };
+		const device = (
+			await hreq("/api/auth/device/code", {
+				method: "POST",
+				body: { clientName: "</strong><script>alert(1)</script>" },
+			})
+		).data as { userCode: string; deviceCode: string };
+		const approval = await hreq("/api/auth/device/approve", {
+			method: "POST",
+			token: scoped.token,
+			body: { userCode: device.userCode },
+		});
+		expect(approval.status).toBe(403);
+		for (const endpoint of ["/api/notifiers", "/api/push/devices"])
+			expect((await hreq(endpoint, { token: scoped.token })).status).toBe(403);
+		const me = (await hreq("/api/me", { token: scoped.token })).data as {
+			tokens: { orgId: string }[];
+		};
+		expect(me.tokens.map((t) => t.orgId)).toEqual([org.id]);
+		expect(
+			(
+				await hreq(path + "/members/" + user.id, {
+					method: "PATCH",
+					token,
+					body: { role: "member" },
+				})
+			).status,
+		).toBe(400);
+		expect((await hreq(path + "/members/" + user.id, { method: "DELETE", token })).status).toBe(
+			400,
+		);
+		expect((await hreq("/api/me", { cookie: "__Host-nahboard_session=%zz" })).status).toBe(401);
+		expect((await hreq("/device?code=" + device.userCode)).data).not.toContain(device.deviceCode);
+		expect(
+			(
+				await hreq(path + "/entries", {
+					method: "POST",
+					token,
+					body: { channel: "general", chatId: "security", body: token },
+				})
+			).status,
+		).toBe(422);
+	});
+
+	it("binds email sign-in to one browser and never auto-approves a caller-supplied device", async () => {
+		let link = "";
+		const orig = globalThis.fetch;
+		globalThis.fetch = (async (_url, init) => {
+			link = JSON.parse(init?.body as string).verifyUrl;
+			return new Response("{}");
+		}) as typeof fetch;
+		try {
+			const start = await hreq("/api/auth/device/code", { method: "POST" });
+			const { deviceCode, userCode } = start.data as { deviceCode: string; userCode: string };
+			const magic = await hreq("/api/auth/magic-link", {
+				method: "POST",
+				body: { email: "verified@example.test", deviceCode, userCode },
+			});
+			const url = new URL(link);
+			expect(url.origin).toBe("https://cloud.nahboard.test");
+			const verify = url.pathname + url.search;
+			expect((await hreq(verify)).status).toBe(400);
+			const cookie = magic.headers.get("Set-Cookie")!.split(";")[0];
+			const responses = await Promise.all([hreq(verify, { cookie }), hreq(verify, { cookie })]);
+			expect(responses.map((r) => r.status).sort((a, b) => a - b)).toEqual([302, 400]);
+			expect(
+				(await hreq("/api/auth/device/token", { method: "POST", body: { deviceCode } })).status,
+			).toBe(428);
+			const session = responses
+				.find((r) => r.status === 302)!
+				.headers.get("Set-Cookie")!
+				.split(";")[0];
+			const logout = await hreq("/api/auth/logout", {
+				method: "POST",
+				cookie: session,
+				headers: { Origin: url.origin },
+			});
+			expect(logout.headers.get("Set-Cookie")).toContain("Max-Age=0");
+			expect((await hreq("/api/me", { cookie: session })).status).toBe(401);
+		} finally {
+			globalThis.fetch = orig;
+		}
+	});
+
+	it("rejects unsafe OAuth redirects and separates unverified identities", async () => {
+		for (const value of ["//evil.test", "/\\evil.test", "/\t/evil.test", "https://evil.test"])
+			expect(safeRedirect(value)).toBe("/");
+		expect(safeRedirect("/?org=demo")).toBe("/?org=demo");
+		const input = { email: "verify-me@example.test", username: "verifyme", displayName: "Test" };
+		const a = await provisionOAuthUser(
+			env.DB,
+			{ HOSTED_MODE: "true" },
+			{ ...input, provider: "github", providerUserId: "test-gh-unverified", emailVerified: false },
+		);
+		const b = await provisionOAuthUser(
+			env.DB,
+			{ HOSTED_MODE: "true" },
+			{ ...input, provider: "email", providerUserId: input.email, emailVerified: true },
+		);
+		expect(a.user.id).not.toBe(b.user.id);
+	});
+
+	it("enforces quotas across parallel owners, seat claims, notifiers and token rotation", async () => {
+		const { token, path } = await fixture("concurrent");
+		const creates = await Promise.all(
+			["sideone", "sidetwo"].map((name) =>
+				hreq("/api/orgs", { method: "POST", token, body: { name } }),
+			),
+		);
+		expect(creates.map((r) => r.status).sort((a, b) => a - b)).toEqual([201, 402]);
+		const invite = (await hreq(path + "/invites", { method: "POST", token })).data as {
+			code: string;
+		};
+		const others = await Promise.all(["seconduser", "thirduser", "fourthuser"].map(fixture));
+		const joins = await Promise.all(
+			others.map((other) =>
+				hreq("/api/invites/" + invite.code + "/accept", { method: "POST", token: other.token }),
+			),
+		);
+		expect(joins.map((r) => r.status).sort((a, b) => a - b)).toEqual([200, 200, 402]);
+		const notifiers = await Promise.all(
+			[1, 2, 3, 4].map((n) =>
+				hreq("/api/notifiers", {
+					method: "POST",
+					token,
+					body: { targetUrl: "https://hooks.example.test/" + n },
+				}),
+			),
+		);
+		expect(notifiers.map((r) => r.status).sort((a, b) => a - b)).toEqual([201, 201, 201, 402]);
+		const another = (await hreq("/api/tokens", { method: "POST", token, body: {} })).data as {
+			token: string;
+		};
+		const polls = await Promise.all(
+			[token, another.token].map((t) => hreq("/api/notifications", { token: t })),
+		);
+		expect(polls.map((r) => r.status).sort((a, b) => a - b)).toEqual([200, 429]);
+		expect(Number(polls.find((r) => r.status === 429)?.headers.get("Retry-After"))).toBeGreaterThan(
+			0,
+		);
+		const member = others[joins.findIndex((r) => r.status === 200)];
+		expect(
+			(
+				await hreq(path + "/members/" + member.user.id, {
+					method: "PATCH",
+					token,
+					body: { role: "admin" },
+				})
+			).status,
+		).toBe(402);
+		expect(
+			(await hreq(path + "/members/" + member.user.id, { method: "DELETE", token })).status,
+		).toBe(200);
+		expect((await hreq(path + "/export", { token: member.token })).status).toBe(404);
+		expect(
+			(
+				await hreq("/api/invites/" + invite.code + "/accept", {
+					method: "POST",
+					token: member.token,
+				})
+			).status,
+		).toBe(403);
+	});
+
+	it("counts UTF-8 entry bytes and applies retention to direct reads, replies and exports", async () => {
+		const { token, path } = await fixture("retention");
+		const body = { title: "é", body: "🌟", note: "中", channel: "general", chatId: "thread-test" };
+		const entry = (await hreq(path + "/entries", { method: "POST", token, body })).data as {
+			entry: { id: string; metadata: unknown };
+		};
+		const bytes = new TextEncoder().encode(
+			body.title + body.body + body.note + JSON.stringify(entry.entry.metadata),
+		).length;
+		expect((await hreq(path + "/usage", { token })).data).toMatchObject({
+			usage: { textBytes: bytes },
+		});
+		const threadId = entry.entry.id;
+		const reply = (
+			await hreq(path + "/entries", { method: "POST", token, body: { ...body, threadId } })
+		).data as { entry: { id: string } };
+		const expire = async (id: string) =>
+			env.DB.prepare("UPDATE entries SET created_at='2001-01-01T00:00:00.000Z' WHERE id=?")
+				.bind(id)
+				.run();
+		await expire(reply.entry.id);
+		expect((await hreq(path + "/entries/" + threadId, { token })).data).toMatchObject({
+			replies: [],
+		});
+		await expire(threadId);
+		expect((await hreq(path + "/entries/" + threadId, { token })).status).toBe(404);
+		expect(
+			(await hreq(path + "/entries", { method: "POST", token, body: { ...body, threadId } }))
+				.status,
+		).toBe(404);
+		expect((await hreq(path + "/export", { token })).data).toMatchObject({ entries: [] });
+		expect((await req(path + "/entries/" + threadId, { token })).status).toBe(200);
+	});
+
+	it("counts bytes through a Workers fixed-length stream before publishing", async () => {
+		const { token, path } = await fixture("workerstream");
+		let streamed = false;
+		const app = createApp({
+			db: env.DB,
+			env: { HOSTED_MODE: "true" },
+			blobStore: {
+				...mockBlobStore,
+				async putStream(key, stream, contentType) {
+					streamed = true;
+					const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+					return mockBlobStore.put(key, bytes, contentType);
+				},
+			},
+		});
+		const response = await app.fetch(
+			new Request("https://cloud.nahboard.test" + path + "/blobs?key=stream", {
+				method: "POST",
+				headers: { Authorization: "Bearer " + token, "Content-Length": "5" },
+				body: "hello",
+			}),
+		);
+		expect(streamed).toBe(true);
+		expect(response.status).toBe(201);
+		expect(await response.json()).toMatchObject({ blob: { sizeBytes: 5 } });
+	});
+
+	it("reserves actual blob deltas and verifies immutable objects before publication", async () => {
+		const { token, path, org } = await fixture("accounting");
+		const base = path + "/blobs";
+		const put = (key: string, body: string) =>
+			hreq(base + "?key=" + key, {
+				token,
+				method: "POST",
+				body,
+				headers: { "Content-Type": "text/html" },
+			});
+		const first = await put("demo", "hello");
+		const id = (first.data as { blob: { id: string } }).blob.id;
+		const max = 5 * 1024 ** 3;
+		await env.DB.prepare(
+			"INSERT INTO blobs(id,org_id,key,file_name,content_type,size_bytes,created_at) VALUES('fill',?,'fill','fill','text/plain',?,'now')",
+		)
+			.bind(org.id, max - 5)
+			.run();
+		const replacement = await put("demo", "hi");
+		expect(replacement.data).toMatchObject({ blob: { id, sizeBytes: 2 } });
+		expect((await put("demo", "longer")).status).toBe(402);
+		const read = await hreq(base + "/demo", { token });
+		expect(read.data).toBe("hi");
+		expect(read.headers.get("Content-Disposition")).toContain("attachment");
+		expect(read.headers.get("Content-Security-Policy")).toContain("sandbox");
+		const confirm = (sizeBytes: number) =>
+			hreq(base + "/confirm", {
+				method: "POST",
+				token,
+				body: { key: "demo", sizeBytes, sha256: "untrusted" },
+			});
+		expect((await confirm(1)).status).toBe(409);
+		const presign = await hreq(base + "/presign", {
+			method: "POST",
+			token,
+			body: { key: "demo", sizeBytes: 5, contentType: "text/plain" },
+		});
+		expect(presign.status).toBe(200);
+		const url = new URL((presign.data as { uploadUrl: string }).uploadUrl);
+		expect(url.searchParams.get("X-Amz-SignedHeaders")).toBe(
+			"content-length;content-type;host;if-none-match",
+		);
+		expect((await put("other", "x")).status).toBe(402);
+		expect((await confirm(5)).status).toBe(404);
+		const physical = url.pathname.split("/").slice(2).join("/");
+		await mockBlobStore.put(physical, new Uint8Array(6), "text/plain");
+		expect((await confirm(5)).status).toBe(400);
+		expect((await confirm(1)).status).toBe(400);
+		await mockBlobStore.put(physical, new Uint8Array(5), "text/plain");
+		const confirms = await Promise.all([confirm(5), confirm(5)]);
+		expect(confirms.map((r) => r.status).sort((a, b) => a - b)).toEqual([201, 409]);
+		expect(confirms.find((r) => r.status === 201)?.data).toMatchObject({
+			blob: { id, sizeBytes: 5, sha256: "" },
+		});
+		expect((await hreq(path + "/usage", { token })).data).toMatchObject({
+			usage: { blobBytes: max },
+		});
+		expect((await hreq(base + "/demo", { method: "DELETE", token })).status).toBe(200);
+		expect((await hreq(base + "/demo", { method: "DELETE", token })).data).toMatchObject({
+			deleted: false,
+		});
+		for (const suffix of ["/demo", "/presign-get/demo"])
+			expect((await hreq(base + suffix, { token })).status).toBe(404);
+		expect((await hreq(path + "/usage", { token })).data).toMatchObject({
+			usage: { blobBytes: max - 5 },
+		});
+		const racing = await Promise.all([put("one", "abc"), put("two", "xyz")]);
+		expect(racing.map((r) => r.status).sort((a, b) => a - b)).toEqual([201, 402]);
+	});
+
+	it("blocks private addresses after URL normalization and disables hosted redirects", async () => {
+		for (const host of [
+			"[::ffff:127.0.0.1]",
+			"[::ffff:a00:1]",
+			"[fe90::1]",
+			"[fd12::1]",
+			"[::1]",
+			"[64:ff9b::7f00:1]",
+			"2130706433",
+			"0x7f000001",
+			"0177.0.0.1",
+			"localhost.",
+			"foo.localhost.",
+			"192.168.1.2",
+			"user:secret@example.org",
+		]) {
+			expect(isSafeNotifierUrl("https://" + host + "/").ok, host).toBe(false);
+		}
+		expect(isSafeNotifierUrl("https://fcdomain.example").ok).toBe(true);
+		const { token } = await fixture("redirectcheck");
+		await hreq("/api/notifiers", {
+			method: "POST",
+			token,
+			body: { targetUrl: "https://hooks.example.test/notify" },
+		});
+		const orig = globalThis.fetch;
+		let redirect;
+		globalThis.fetch = (async (_url, init) => {
+			redirect = init?.redirect;
+			return new Response(null, { status: 307, headers: { Location: "https://localhost/" } });
+		}) as typeof fetch;
+		try {
+			expect(
+				(await hreq("/api/notifiers/test", { token, method: "POST", body: {} })).data,
+			).toMatchObject({ failed: 1 });
+			expect(redirect).toBe("error");
+		} finally {
+			globalThis.fetch = orig;
+		}
+	});
+
+	it("ignores checkout metadata, rejects stale signatures and applies subscription events once in order", async () => {
+		const { token, org, path } = await fixture("stripecheck");
+		expect(
+			(
+				await hreq(path + "/billing/checkout", {
+					method: "POST",
+					token,
+					body: { tier: "team", successUrl: "https://elsewhere.invalid/" },
+				})
+			).status,
+		).toBe(400);
+		const now = Math.floor(Date.now() / 1000);
+		const obj = {
+			id: "sub_check",
+			customer: "cus_check",
+			metadata: { org_id: org.id, plan_tier: "team" },
+			status: "active",
+		};
+		const send = async (id: string, created: number, type: string, object: unknown, ts = now) => {
+			const payload = JSON.stringify({ id, created, type, data: { object } });
+			return hreq("/api/webhooks/stripe", {
+				method: "POST",
+				headers: { "Stripe-Signature": await signStripe(payload, ts) },
+				body: payload,
+			});
+		};
+		const type = "customer.subscription.updated";
+		const tier = async () =>
+			((await hreq(path + "/usage", { token })).data as { plan: { tier: string } }).plan.tier;
+		expect((await send("old", now, type, obj, now - 400)).status).toBe(401);
+		await send("checkout_only", now - 5, "checkout.session.completed", {
+			...obj,
+			subscription: obj.id,
+		});
+		expect(await tier()).toBe("free");
+		await send("not_bound", now - 5, type, {
+			...obj,
+			items: { data: [{ price: { id: "price_team_mo" } }] },
+		});
+		expect(await tier()).toBe("free");
+		await env.DB.prepare(
+			"UPDATE org_subscriptions SET stripe_customer_id=?,stripe_subscription_id=? WHERE org_id=?",
+		)
+			.bind(obj.customer, obj.id, org.id)
+			.run();
+		await send("unknown", now - 4, type, {
+			...obj,
+			items: { data: [{ price: { id: "unknown" } }] },
+		});
+		expect(await tier()).toBe("free");
+		const pro = { ...obj, items: { data: [{ price: { id: "price_pro_mo" } }] } };
+		const concurrent = await Promise.all([1, 2].map(() => send("paid", now - 3, type, pro)));
+		expect(concurrent.map((r) => r.status)).toEqual([200, 200]);
+		expect(concurrent.filter((r) => (r.data as { duplicate?: boolean }).duplicate)).toHaveLength(1);
+		expect(await tier()).toBe("pro");
+		await send("foreign", now - 2, type, { ...obj, customer: "cus_wrong" });
+		expect(await tier()).toBe("pro");
+		await send("cancel", now, "customer.subscription.deleted", obj);
+		await send("late", now - 1, type, pro);
+		expect(await tier()).toBe("free");
 	});
 });

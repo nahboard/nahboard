@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
+import { lookup } from "node:dns";
+import { Readable } from "node:stream";
+import { isPrivateHost } from "../src/lib/notifiers.ts";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createApp } from "../src/app.ts";
@@ -11,16 +15,39 @@ import { applyMigrationsDir, createNodeSqliteDb } from "./sqlite.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 
-async function readIncomingBody(req) {
-	const chunks = [];
-	for await (const chunk of req) {
-		chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-	}
-	return chunks.length ? Buffer.concat(chunks) : undefined;
+// Validate the address used by the actual socket. Never resolve a second time or follow redirects.
+export function publicNotifierRequest(url, init) {
+	return new Promise((resolve, reject) => {
+		const req = https.request(
+			url,
+			{
+				method: "POST",
+				headers: init.headers,
+				signal: init.signal,
+				agent: false,
+				lookup(host, options, callback) {
+					lookup(host, { ...options, all: true }, (err, addresses) => {
+						if (err) return callback(err);
+						const safe = addresses.filter(({ address }) => !isPrivateHost(address));
+						if (!safe.length) return callback(new Error("No public notifier address"));
+						if (options.all) callback(null, safe);
+						else callback(null, safe[0].address, safe[0].family);
+					});
+				},
+			},
+			(res) => {
+				const status = res.statusCode;
+				res.destroy();
+				resolve({ status, ok: status >= 200 && status < 300 });
+			},
+		);
+		req.on("error", reject);
+		req.end(init.body);
+	});
 }
 
 export function createNodeServer(config = {}) {
-	const env = { ...process.env, ...config.env };
+	const env = { ...process.env, ...config.env, notifierFetch: publicNotifierRequest };
 	const dbPath =
 		config.dbPath ?? env.NAHBOARD_DB_PATH ?? path.join(repoRoot, "data", "nahboard.sqlite");
 	const migrationsDir = config.migrationsDir ?? path.join(repoRoot, "migrations");
@@ -63,9 +90,9 @@ export function createNodeServer(config = {}) {
 			}
 
 			const method = req.method || "GET";
-			const body = method === "GET" || method === "HEAD" ? undefined : await readIncomingBody(req);
+			const body = method === "GET" || method === "HEAD" ? undefined : Readable.toWeb(req);
 
-			const webReq = new Request(url, { method, headers, body });
+			const webReq = new Request(url, { method, headers, body, duplex: "half" });
 			const webRes = await app.fetch(webReq, env);
 
 			res.statusCode = webRes.status;
@@ -75,12 +102,10 @@ export function createNodeServer(config = {}) {
 
 			const outBuf = Buffer.from(await webRes.arrayBuffer());
 			res.end(outBuf);
-		} catch (err) {
+		} catch {
 			res.statusCode = 500;
 			res.setHeader("Content-Type", "application/json");
-			res.end(
-				JSON.stringify({ error: err instanceof Error ? err.message : "Internal server error" }),
-			);
+			res.end(JSON.stringify({ error: "Internal server error" }));
 		}
 	});
 

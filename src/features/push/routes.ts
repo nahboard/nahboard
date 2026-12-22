@@ -6,18 +6,20 @@ import {
 	type ApnsEnvironment,
 	type PushDispatchSummary,
 } from "../../lib/apns.ts";
-import { requireAuth, resolveOrgAccess } from "../../lib/auth.ts";
+import { requireAccount, requireAuth, resolveOrgAccess } from "../../lib/auth.ts";
 import { newId, slugify } from "../../lib/crypto.ts";
 import type { DbClient, DbPreparedStatement } from "../../lib/db.ts";
 import { scanForSecrets } from "../../lib/guardrails.ts";
 import { logEvent } from "../../lib/log.ts";
 import {
 	dispatchUserNotifiers,
-	isValidNotifierUrl,
+	isSafeNotifierUrl,
+	shouldAllowPrivateNotifierUrls,
 	VALID_NOTIFIER_KINDS,
 	type NotifierDispatchSummary,
 	type UserNotifierRow,
 } from "../../lib/notifiers.ts";
+import { isHostedMode, userLimits, retentionCutoff, getOrgPlan } from "../../lib/plans.ts";
 import {
 	markSlackPingResolved,
 	postPingReplyToSlack,
@@ -165,12 +167,12 @@ async function countOpenUnread(
 					COUNT(*) AS open_count,
 					SUM(CASE WHEN read_at IS NULL THEN 1 ELSE 0 END) AS unread_count
 				FROM human_pings
-				WHERE target_user_id = ? AND org_id = ? AND status = 'open'`
+ WHERE org_id IN (SELECT org_id FROM org_members WHERE user_id=target_user_id) AND target_user_id = ? AND org_id = ? AND status = 'open'`
 				: `SELECT
 					COUNT(*) AS open_count,
 					SUM(CASE WHEN read_at IS NULL THEN 1 ELSE 0 END) AS unread_count
 				FROM human_pings
-				WHERE target_user_id = ? AND status = 'open'`,
+ WHERE org_id IN (SELECT org_id FROM org_members WHERE user_id=target_user_id) AND target_user_id = ? AND status = 'open'`,
 		)
 		.bind(...(tokenOrgId ? [userId, tokenOrgId] : [userId]))
 		.first<{ open_count: number; unread_count: number | null }>();
@@ -217,7 +219,7 @@ async function loadPingForParticipant(
 			JOIN organizations o ON o.id = p.org_id
 			JOIN users tu ON tu.id = p.target_user_id
 			LEFT JOIN users su ON su.id = p.sender_user_id
-			WHERE p.id = ?
+			WHERE p.id = ? AND EXISTS (SELECT 1 FROM org_members om WHERE om.org_id=p.org_id AND om.user_id=?)
 				AND (
 					p.target_user_id = ?
 					OR p.sender_user_id = ?
@@ -228,11 +230,11 @@ async function loadPingForParticipant(
 				)
 			LIMIT 1`,
 		)
-		.bind(pingId, userId, userId, userId)
+		.bind(pingId, userId, userId, userId, userId)
 		.first<HumanPingRow>();
 }
 
-pushRoutes.post("/api/push/devices", requireAuth, async (c) => {
+pushRoutes.post("/api/push/devices", requireAuth, requireAccount, async (c) => {
 	const auth = c.get("auth");
 	const input = await c.req.json<RegisterDeviceBody>().catch(() => ({}) as RegisterDeviceBody);
 	const deviceToken = normalizeDeviceToken(input.deviceToken);
@@ -251,6 +253,19 @@ pushRoutes.post("/api/push/devices", requireAuth, async (c) => {
 	}
 
 	const db = c.get("db");
+	if (isHostedMode(c.env)) {
+		const hasApns = (await userLimits(db, c.env, auth.userId)).features.apnsPush;
+		if (!hasApns) {
+			return c.json(
+				{
+					error: "Managed APNs push notifications require a Pro or Team plan in hosted mode.",
+					code: "FEATURE_REQUIRED",
+					feature: "apnsPush",
+				},
+				402,
+			);
+		}
+	}
 	const now = new Date().toISOString();
 	const existing = await db
 		.prepare("SELECT id FROM push_devices WHERE device_token = ? LIMIT 1")
@@ -301,7 +316,7 @@ pushRoutes.post("/api/push/devices", requireAuth, async (c) => {
 	);
 });
 
-pushRoutes.get("/api/push/devices", requireAuth, async (c) => {
+pushRoutes.get("/api/push/devices", requireAuth, requireAccount, async (c) => {
 	const auth = c.get("auth");
 	const rows = await c
 		.get("db")
@@ -336,7 +351,7 @@ pushRoutes.get("/api/push/devices", requireAuth, async (c) => {
 	});
 });
 
-pushRoutes.delete("/api/push/devices/:deviceToken", requireAuth, async (c) => {
+pushRoutes.delete("/api/push/devices/:deviceToken", requireAuth, requireAccount, async (c) => {
 	const auth = c.get("auth");
 	const token = normalizeDeviceToken(c.req.param("deviceToken"));
 	const res = await c
@@ -357,7 +372,7 @@ interface CreateNotifierBody {
 	secret?: string;
 }
 
-pushRoutes.get("/api/notifiers", requireAuth, async (c) => {
+pushRoutes.get("/api/notifiers", requireAuth, requireAccount, async (c) => {
 	const auth = c.get("auth");
 	const rows = await c
 		.get("db")
@@ -384,7 +399,7 @@ pushRoutes.get("/api/notifiers", requireAuth, async (c) => {
 	});
 });
 
-pushRoutes.post("/api/notifiers", requireAuth, async (c) => {
+pushRoutes.post("/api/notifiers", requireAuth, requireAccount, async (c) => {
 	const auth = c.get("auth");
 	const db = c.get("db");
 	const input = await c.req.json<CreateNotifierBody>().catch(() => ({}) as CreateNotifierBody);
@@ -396,20 +411,56 @@ pushRoutes.post("/api/notifiers", requireAuth, async (c) => {
 	if (!VALID_NOTIFIER_KINDS.has(kind)) {
 		return c.json({ error: "kind must be one of: webhook, slack, discord, ntfy" }, 400);
 	}
-	if (!targetUrl || !isValidNotifierUrl(targetUrl)) {
-		return c.json({ error: "targetUrl must be a valid http(s) URL" }, 400);
+	if (!targetUrl) {
+		return c.json({ error: "targetUrl is required" }, 400);
+	}
+	const urlCheck = isSafeNotifierUrl(targetUrl, {
+		allowPrivate: shouldAllowPrivateNotifierUrls(c.env),
+	});
+	if (!urlCheck.ok) {
+		return c.json({ error: urlCheck.reason, code: "INVALID_NOTIFIER_URL" }, 400);
+	}
+
+	const maxNotifiers = (await userLimits(db, c.env, auth.userId)).maxNotifiersPerUser;
+	const quotaGuard = c.get("quotaGuard");
+	if (quotaGuard) {
+		const guard = await quotaGuard({
+			action: "notifier.create",
+			userId: auth.userId,
+			env: c.env,
+		});
+		if (!guard.allowed) {
+			return c.json(
+				{ error: guard.error ?? "Quota exceeded", code: guard.code },
+				guard.status ?? 402,
+			);
+		}
 	}
 
 	const now = new Date().toISOString();
 	const id = newId("ntfr");
-	await db
+	const added = await db
 		.prepare(
 			`INSERT INTO user_notifiers (id, user_id, kind, label, target_url, secret, enabled, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+			SELECT ?, ?, ?, ?, ?, ?, 1, ?, ? WHERE ? IS NULL OR (SELECT COUNT(*) FROM user_notifiers WHERE user_id=?)<?`,
 		)
-		.bind(id, auth.userId, kind, label, targetUrl, secret, now, now)
+		.bind(
+			id,
+			auth.userId,
+			kind,
+			label,
+			targetUrl,
+			secret,
+			now,
+			now,
+			maxNotifiers,
+			auth.userId,
+			maxNotifiers,
+		)
 		.run();
 
+	if (!added.meta.changes)
+		return c.json({ error: "Notifier limit reached", code: "QUOTA_EXCEEDED" }, 402);
 	logEvent("info", "notifier.created", { userId: auth.userId, notifierId: id, kind });
 
 	return c.json(
@@ -429,7 +480,7 @@ pushRoutes.post("/api/notifiers", requireAuth, async (c) => {
 	);
 });
 
-pushRoutes.delete("/api/notifiers/:notifierId", requireAuth, async (c) => {
+pushRoutes.delete("/api/notifiers/:notifierId", requireAuth, requireAccount, async (c) => {
 	const auth = c.get("auth");
 	const notifierId = c.req.param("notifierId");
 	const res = await c
@@ -441,7 +492,7 @@ pushRoutes.delete("/api/notifiers/:notifierId", requireAuth, async (c) => {
 	return c.json({ ok: true, id: notifierId, deleted: (res.meta.changes ?? 0) > 0 });
 });
 
-pushRoutes.post("/api/notifiers/test", requireAuth, async (c) => {
+pushRoutes.post("/api/notifiers/test", requireAuth, requireAccount, async (c) => {
 	const auth = c.get("auth");
 	const input = await c.req.json<TestPushBody>().catch(() => ({}) as TestPushBody);
 	const title = (input.title ?? "").trim() || "Nahboard Test Notification";
@@ -466,7 +517,7 @@ pushRoutes.post("/api/notifiers/test", requireAuth, async (c) => {
 	});
 });
 
-pushRoutes.post("/api/push/test", requireAuth, async (c) => {
+pushRoutes.post("/api/push/test", requireAuth, requireAccount, async (c) => {
 	const auth = c.get("auth");
 	const db = c.get("db");
 	const input = await c.req.json<TestPushBody>().catch(() => ({}) as TestPushBody);
@@ -533,7 +584,7 @@ pushRoutes.post("/api/orgs/:orgRef/pings", requireAuth, async (c) => {
 		(bodyText.split("\n")[0] ?? "").slice(0, 90).trim() ||
 		`Blocker from ${chatId}`;
 
-	const findings = scanForSecrets(`${title}\n${bodyText}`);
+	const findings = scanForSecrets(JSON.stringify(input));
 	if (findings.length > 0) {
 		return c.json(
 			{
@@ -584,9 +635,9 @@ pushRoutes.post("/api/orgs/:orgRef/pings", requireAuth, async (c) => {
 	if (refEntryId) {
 		const validEntry = await db
 			.prepare(
-				"SELECT id, thread_id FROM entries WHERE id = ? AND org_id = ? AND status != 'deleted' LIMIT 1",
+				"SELECT id, thread_id FROM entries WHERE id = ? AND org_id = ? AND status != 'deleted' AND created_at>=? LIMIT 1",
 			)
-			.bind(refEntryId, orgId)
+			.bind(refEntryId, orgId, retentionCutoff((await getOrgPlan(db, c.env, orgId)).limits))
 			.first<{ id: string; thread_id: string | null }>();
 		if (!validEntry) {
 			return c.json({ error: `Referenced entry '${refEntryId}' not found in '${orgSlug}'` }, 404);
@@ -714,8 +765,10 @@ pushRoutes.get("/api/pings", requireAuth, async (c) => {
 	const unreadOnly = c.req.query("unread") === "true";
 	const limit = Math.min(Math.max(Number(c.req.query("limit") ?? 50) || 50, 1), 100);
 
-	const whereParts: string[] = [];
-	const binds: unknown[] = [];
+	const whereParts: string[] = [
+		"EXISTS (SELECT 1 FROM org_members om WHERE om.org_id=p.org_id AND om.user_id=?)",
+	];
+	const binds: unknown[] = [auth.userId];
 
 	if (scope === "outgoing") {
 		whereParts.push("p.sender_user_id = ?");
@@ -830,7 +883,9 @@ pushRoutes.post("/api/pings/:pingId/read", requireAuth, async (c) => {
 	const now = new Date().toISOString();
 
 	const existing = await db
-		.prepare("SELECT id, org_id, read_at FROM human_pings WHERE id = ? AND target_user_id = ?")
+		.prepare(
+			"SELECT id, org_id, read_at FROM human_pings WHERE id = ? AND target_user_id = ? AND org_id IN (SELECT org_id FROM org_members WHERE user_id=target_user_id)",
+		)
 		.bind(pingId, auth.userId)
 		.first<{ id: string; org_id: string; read_at: string | null }>();
 
@@ -859,7 +914,7 @@ pushRoutes.post("/api/pings/read-all", requireAuth, async (c) => {
 		.prepare(
 			auth.tokenOrgId
 				? "UPDATE human_pings SET read_at = ? WHERE target_user_id = ? AND org_id = ? AND read_at IS NULL"
-				: "UPDATE human_pings SET read_at = ? WHERE target_user_id = ? AND read_at IS NULL",
+				: "UPDATE human_pings SET read_at = ? WHERE target_user_id = ? AND read_at IS NULL AND org_id IN (SELECT org_id FROM org_members WHERE user_id=target_user_id)",
 		)
 		.bind(...(auth.tokenOrgId ? [now, auth.userId, auth.tokenOrgId] : [now, auth.userId]))
 		.run();
@@ -958,7 +1013,7 @@ pushRoutes.post("/api/pings/:pingId/reply", requireAuth, async (c) => {
 		return c.json({ error: "body is required" }, 400);
 	}
 
-	const findings = scanForSecrets(bodyText);
+	const findings = scanForSecrets(JSON.stringify(input));
 	if (findings.length > 0) {
 		return c.json(
 			{
@@ -1036,7 +1091,13 @@ pushRoutes.post("/api/pings/:pingId/reply", requireAuth, async (c) => {
 	const sender = buildSender(replyChatId, appName, deviceName, auth.handle);
 	const authorLabel = isAgentFollowUp ? formatAttribution(sender) : `@${auth.handle}`;
 
-	if (isAgentFollowUp) {
+	if (
+		isAgentFollowUp &&
+		(await db
+			.prepare("SELECT 1 FROM org_members WHERE org_id=? AND user_id=?")
+			.bind(ping.org_id, ping.target_user_id)
+			.first())
+	) {
 		[push, notifiers, slack] = await Promise.all([
 			pushToUserDevices(db, c.env, ping.target_user_id, {
 				title: ping.title,

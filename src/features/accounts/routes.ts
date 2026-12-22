@@ -1,8 +1,9 @@
 import { Hono } from "hono";
 import type { AppBindings } from "../../types.ts";
-import { requireAuth, resolveOrgAccess } from "../../lib/auth.ts";
+import { requireAccount, requireAuth, resolveOrgAccess } from "../../lib/auth.ts";
 import { generateToken, newId, sha256Hex, slugify, timingSafeEqual } from "../../lib/crypto.ts";
 import { logEvent } from "../../lib/log.ts";
+import { isHostedMode, isHostedSignupsEnabled } from "../../lib/plans.ts";
 
 export const accountRoutes = new Hono<AppBindings>();
 
@@ -13,8 +14,24 @@ interface SignupBody {
 }
 
 accountRoutes.post("/api/signup", async (c) => {
+	const hosted = isHostedMode(c.env);
+	if (hosted && !isHostedSignupsEnabled(c.env)) {
+		return c.json({ error: "Signups are temporarily paused on this server" }, 503);
+	}
+
 	const body = await c.req.json<SignupBody>().catch(() => ({}) as SignupBody);
 	const expectedCode = (c.env.SIGNUP_CODE ?? "").trim();
+	if (hosted && !expectedCode) {
+		return c.json(
+			{
+				error:
+					"Direct anonymous signup is disabled in hosted mode. Use 'nahboard login' (GitHub/Google/Magic Link) or provide a valid signup code.",
+				code: "OAUTH_REQUIRED",
+			},
+			403,
+		);
+	}
+
 	if (expectedCode) {
 		const providedCode = (body.signupCode ?? "").trim();
 		const matches = providedCode.length > 0 && (await timingSafeEqual(providedCode, expectedCode));
@@ -80,10 +97,10 @@ accountRoutes.get("/api/me", requireAuth, async (c) => {
 		.prepare(
 			`SELECT id, org_id, label, created_at
 		FROM api_tokens
-		WHERE user_id = ? AND revoked_at IS NULL
+		WHERE user_id = ? AND revoked_at IS NULL AND (? IS NULL OR org_id = ?)
 		ORDER BY created_at DESC`,
 		)
-		.bind(auth.userId)
+		.bind(auth.userId, auth.tokenOrgId, auth.tokenOrgId)
 		.all<{
 			id: string;
 			org_id: string | null;
@@ -101,6 +118,7 @@ accountRoutes.get("/api/me", requireAuth, async (c) => {
 			id: auth.tokenId,
 			label: auth.tokenLabel,
 			orgId: auth.tokenOrgId,
+			kind: auth.authKind ?? "token",
 		},
 		tokens: (tokenRows.results ?? []).map((t) => ({
 			id: t.id,
@@ -165,7 +183,7 @@ accountRoutes.post("/api/tokens", requireAuth, async (c) => {
 	);
 });
 
-accountRoutes.delete("/api/tokens/:tokenId", requireAuth, async (c) => {
+accountRoutes.delete("/api/tokens/:tokenId", requireAuth, requireAccount, async (c) => {
 	const auth = c.get("auth");
 	const tokenId = c.req.param("tokenId");
 	const now = new Date().toISOString();

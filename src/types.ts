@@ -1,16 +1,19 @@
 import type { DbClient } from "./lib/db.ts";
 import type { BlobStore } from "./lib/storage.ts";
 
-export type MemberRole = "owner" | "member";
+export type MemberRole = "owner" | "admin" | "member";
+export type PlanTier = "self_hosted" | "free" | "pro" | "team" | "enterprise";
 export type EntryKind = "message" | "snippet";
 export type EntryStatus = "published" | "deleted";
 export type ChannelScope = "org" | "workspace";
 export type AttachmentKind = "artifact" | "blob" | "url" | "gdrive";
 export type StorageDriver = "none" | "local" | "s3" | "r2";
 export type NotifierKind = "webhook" | "slack" | "discord" | "ntfy";
+export type AuthProviderKind = "github" | "google" | "email";
 
 export interface R2ObjectLike {
 	arrayBuffer(): Promise<ArrayBuffer>;
+	body?: ReadableStream<Uint8Array> | null;
 	httpMetadata?: { contentType?: string };
 	size?: number;
 }
@@ -18,7 +21,7 @@ export interface R2ObjectLike {
 export interface R2BucketLike {
 	put(
 		key: string,
-		value: ArrayBuffer | Uint8Array | string,
+		value: ReadableStream | ArrayBuffer | Uint8Array | string,
 		options?: { httpMetadata?: { contentType?: string } },
 	): Promise<unknown>;
 	get(key: string): Promise<R2ObjectLike | null>;
@@ -44,11 +47,42 @@ export interface RuntimeEnv {
 	APNS_PRIVATE_KEY?: string;
 	APNS_KEY_ID?: string;
 	APNS_TEAM_ID?: string;
-	// Optional server-wide fallback webhook notifier for human blocker pings
+	// Optional server-wide fallback webhook for human blocker pings
 	NOTIFY_WEBHOOK_URL?: string;
+	notifierFetch?: (url: string, init: RequestInit) => Promise<{ ok: boolean; status: number }>;
 	NOTIFY_WEBHOOK_SECRET?: string;
 	// Optional Slack API base URL override (defaults to https://slack.com/api; useful for tests)
 	SLACK_API_BASE_URL?: string;
+	// Optional Hosted Cloud mode & kill switches (off by default for self-hosted MIT deployments)
+	HOSTED_MODE?: string;
+	HOSTED_SIGNUPS_ENABLED?: string;
+	HOSTED_UPLOADS_ENABLED?: string;
+	APP_BASE_URL?: string;
+	// Optional OAuth providers (GitHub, Google) & email magic links
+	GITHUB_CLIENT_ID?: string;
+	GITHUB_CLIENT_SECRET?: string;
+	GITHUB_OAUTH_BASE_URL?: string;
+	GITHUB_API_BASE_URL?: string;
+	GOOGLE_CLIENT_ID?: string;
+	GOOGLE_CLIENT_SECRET?: string;
+	GOOGLE_OAUTH_BASE_URL?: string;
+	GOOGLE_API_BASE_URL?: string;
+	EMAIL_WEBHOOK_URL?: string;
+	EMAIL_WEBHOOK_SECRET?: string;
+	RESEND_API_KEY?: string;
+	EMAIL_FROM?: string;
+	// Optional Stripe billing configuration
+	STRIPE_SECRET_KEY?: string;
+	STRIPE_WEBHOOK_SECRET?: string;
+	STRIPE_API_BASE_URL?: string;
+	STRIPE_PRICE_PRO_MONTHLY?: string;
+	STRIPE_PRICE_PRO_YEARLY?: string;
+	STRIPE_PRICE_TEAM_MONTHLY?: string;
+	STRIPE_PRICE_TEAM_YEARLY?: string;
+	STRIPE_PRICE_TEAM_SEAT_MONTHLY?: string;
+	STRIPE_PRICE_STORAGE_50GB?: string;
+	// Allow dynamic D1 shard bindings (e.g. DB_SHARD_EU1)
+	[key: `DB_SHARD_${string}`]: DbClient | undefined;
 }
 
 export interface AuthContext {
@@ -58,6 +92,7 @@ export interface AuthContext {
 	userId: string;
 	handle: string;
 	displayName: string;
+	authKind?: "token" | "session";
 }
 
 export interface AttachmentRef {
@@ -74,6 +109,9 @@ export interface OrgAccess {
 	orgDescription: string;
 	storageUri: string;
 	driveUrl: string;
+	githubOrgLogin: string;
+	allowedEmailDomain: string;
+	shardId: string;
 	role: MemberRole;
 }
 
@@ -140,11 +178,34 @@ export interface EntryRecord {
 	workspace_name: string | null;
 }
 
+export type ResolveOrgDbFn = (
+	orgId: string,
+	shardId: string,
+	env: RuntimeEnv,
+) => Promise<DbClient | null>;
+
+export interface QuotaCheckResult {
+	allowed: boolean;
+	error?: string;
+	code?: string;
+	status?: 402 | 403 | 413 | 429;
+}
+
+export type QuotaGuardFn = (params: {
+	action: "org.create" | "invite.accept" | "blob.upload" | "entry.create" | "notifier.create";
+	orgId?: string;
+	userId: string | null;
+	sizeBytes?: number;
+	env: RuntimeEnv;
+}) => Promise<QuotaCheckResult>;
+
 export interface HonoVariables {
 	auth: AuthContext;
 	requestId: string;
 	db: DbClient;
 	blobStore: BlobStore;
+	resolveOrgDb?: ResolveOrgDbFn;
+	quotaGuard?: QuotaGuardFn;
 }
 
 export type AppBindings = {

@@ -124,6 +124,10 @@ nahboard notifier test
 
 ---
 
+## Hosted Cloud Mode (Optional)
+
+By default, Nahboard runs in ungated MIT self-hosted mode (`HOSTED_MODE` unset/false). To run a multi-tenant hosted deployment with GitHub/Google/Magic-Link OAuth, RFC 8628 CLI device login (`nahboard login`), Stripe billing, SSRF-hardened notifiers, and R2/S3 blob quotas, see [`docs/HOSTED_MODE.md`](./docs/HOSTED_MODE.md) and the optional env block in `.dev.vars.example`.
+
 ## Development & Tests
 
 Requires **Node 22.23+ or 24.22+** (for built-in `node:sqlite`, TypeScript stripping, and the Cloudflare `cf` CLI):
