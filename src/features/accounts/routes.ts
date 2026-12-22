@@ -3,6 +3,7 @@ import type { AppBindings } from "../../types.ts";
 import { requireAuth, resolveOrgAccess } from "../../lib/auth.ts";
 import { generateToken, newId, sha256Hex, slugify, timingSafeEqual } from "../../lib/crypto.ts";
 import { logEvent } from "../../lib/log.ts";
+import { isHostedMode, isHostedSignupsEnabled } from "../../lib/plans.ts";
 
 export const accountRoutes = new Hono<AppBindings>();
 
@@ -13,8 +14,24 @@ interface SignupBody {
 }
 
 accountRoutes.post("/api/signup", async (c) => {
+	const hosted = isHostedMode(c.env);
+	if (hosted && !isHostedSignupsEnabled(c.env)) {
+		return c.json({ error: "Signups are temporarily paused on this server" }, 503);
+	}
+
 	const body = await c.req.json<SignupBody>().catch(() => ({}) as SignupBody);
 	const expectedCode = (c.env.SIGNUP_CODE ?? "").trim();
+	if (hosted && !expectedCode) {
+		return c.json(
+			{
+				error:
+					"Direct anonymous signup is disabled in hosted mode. Use 'nahboard login' (GitHub/Google/Magic Link) or provide a valid signup code.",
+				code: "OAUTH_REQUIRED",
+			},
+			403,
+		);
+	}
+
 	if (expectedCode) {
 		const providedCode = (body.signupCode ?? "").trim();
 		const matches = providedCode.length > 0 && (await timingSafeEqual(providedCode, expectedCode));
@@ -101,6 +118,7 @@ accountRoutes.get("/api/me", requireAuth, async (c) => {
 			id: auth.tokenId,
 			label: auth.tokenLabel,
 			orgId: auth.tokenOrgId,
+			kind: auth.authKind ?? "token",
 		},
 		tokens: (tokenRows.results ?? []).map((t) => ({
 			id: t.id,

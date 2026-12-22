@@ -6,6 +6,8 @@ const procEnv = (globalThis as { process?: { env?: Record<string, string | undef
 const configuredWorkerName = procEnv?.WORKER_NAME?.trim() || "nahboard";
 const configuredD1Name = procEnv?.D1_DATABASE_NAME?.trim() || "nahboard-db";
 const configuredD1Id = procEnv?.D1_DATABASE_ID?.trim();
+const configuredR2Bucket = procEnv?.R2_BUCKET_NAME?.trim();
+const hostedMode = procEnv?.HOSTED_MODE?.trim().toLowerCase() === "true";
 
 export default defineConfig({
 	worker: {
@@ -35,6 +37,29 @@ export default defineConfig({
 			APNS_PRIVATE_KEY: bindings.secret(),
 			APNS_KEY_ID: bindings.secret(),
 			APNS_TEAM_ID: bindings.secret(),
+			...(configuredR2Bucket ? { BLOBS: bindings.r2({ name: configuredR2Bucket }) } : {}),
+			...(hostedMode
+				? {
+						HOSTED_MODE: bindings.secret(),
+						HOSTED_SIGNUPS_ENABLED: bindings.secret(),
+						HOSTED_UPLOADS_ENABLED: bindings.secret(),
+						APP_BASE_URL: bindings.secret(),
+						GITHUB_CLIENT_ID: bindings.secret(),
+						GITHUB_CLIENT_SECRET: bindings.secret(),
+						GOOGLE_CLIENT_ID: bindings.secret(),
+						GOOGLE_CLIENT_SECRET: bindings.secret(),
+						RESEND_API_KEY: bindings.secret(),
+						EMAIL_FROM: bindings.secret(),
+						STRIPE_SECRET_KEY: bindings.secret(),
+						STRIPE_WEBHOOK_SECRET: bindings.secret(),
+						STRIPE_PRICE_PRO_MONTHLY: bindings.secret(),
+						STRIPE_PRICE_PRO_YEARLY: bindings.secret(),
+						STRIPE_PRICE_TEAM_MONTHLY: bindings.secret(),
+						STRIPE_PRICE_TEAM_YEARLY: bindings.secret(),
+						STRIPE_PRICE_TEAM_SEAT_MONTHLY: bindings.secret(),
+						STRIPE_PRICE_STORAGE_50GB: bindings.secret(),
+					}
+				: {}),
 		},
 	},
 });

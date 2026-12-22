@@ -423,5 +423,53 @@ describe("Nahboard standalone Node + SQLite server, local blobs, notifiers, and 
 					String(p.text).includes("Got it, continuing deploy."),
 			),
 		);
+
+		// CLI usage & portable JSON export commands work cleanly on Node SQLite.
+		const usageRes = await runCli(["usage", "--json"], { cwd: projectDir, env: cliEnv });
+		assert.equal(usageRes.code, 0, usageRes.stderr);
+		const usageJson = JSON.parse(usageRes.stdout);
+		assert.equal(usageJson.plan.tier, "self_hosted");
+		assert.ok(usageJson.usage.memberCount >= 1);
+
+		const exportPath = path.join(tmpDir, "export.json");
+		const exportRes = await runCli(["export", exportPath], { cwd: projectDir, env: cliEnv });
+		assert.equal(exportRes.code, 0, exportRes.stderr);
+		const exported = JSON.parse(fs.readFileSync(exportPath, "utf8"));
+		assert.equal(exported.schemaVersion, 1);
+		assert.ok(Array.isArray(exported.entries) && exported.entries.length >= 1);
+
+		// X-Poll-Interval header is returned from /api/notifications (5s in self-hosted mode).
+		const aliceToken = JSON.parse(signup.stdout).token;
+		const pollRes = await fetch(`${baseUrl}/api/notifications`, {
+			headers: { Authorization: `Bearer ${aliceToken}` },
+		});
+		assert.equal(pollRes.status, 200);
+		assert.equal(pollRes.headers.get("X-Poll-Interval"), "5");
+
+		// Device flow works on self-hosted Node server too.
+		const dStart = await fetch(`${baseUrl}/api/auth/device/code`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ clientName: "node-test" }),
+		});
+		assert.equal(dStart.status, 201);
+		const dStartJson = await dStart.json();
+		const dApprove = await fetch(`${baseUrl}/api/auth/device/approve`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${aliceToken}`,
+			},
+			body: JSON.stringify({ userCode: dStartJson.userCode }),
+		});
+		assert.equal(dApprove.status, 200);
+		const dTok = await fetch(`${baseUrl}/api/auth/device/token`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ deviceCode: dStartJson.deviceCode }),
+		});
+		assert.equal(dTok.status, 200);
+		const dTokJson = await dTok.json();
+		assert.match(dTokJson.token, /^nhb_/);
 	});
 });

@@ -52,6 +52,69 @@ export function isValidNotifierUrl(raw: string): boolean {
 	}
 }
 
+function isPrivateIpv4(hostname: string): boolean {
+	const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
+	if (!match) return false;
+	const [a, b] = [Number(match[1]), Number(match[2])];
+	if (a === 0 || a === 10 || a === 127) return true;
+	if (a === 169 && b === 254) return true;
+	if (a === 172 && b >= 16 && b <= 31) return true;
+	if (a === 192 && b === 168) return true;
+	if (a === 100 && b >= 64 && b <= 127) return true;
+	return false;
+}
+
+function isPrivateHost(hostname: string): boolean {
+	const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+	if (!host) return true;
+	if (host === "localhost" || host.endsWith(".localhost")) return true;
+	if (host.endsWith(".local") || host.endsWith(".internal")) return true;
+	if (isPrivateIpv4(host)) return true;
+	if (host === "::1" || host === "::" || host === "0:0:0:0:0:0:0:1") return true;
+	if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80:")) return true;
+	if (host.startsWith("::ffff:")) {
+		return isPrivateIpv4(host.slice(7));
+	}
+	return false;
+}
+
+// Enforces HTTPS + blocks loopback/RFC1918/metadata targets in hosted mode to prevent SSRF.
+export function isSafeNotifierUrl(
+	raw: string,
+	options: { allowPrivate?: boolean } = {},
+): { ok: true } | { ok: false; reason: string } {
+	let parsed: URL;
+	try {
+		parsed = new URL(raw);
+	} catch {
+		return { ok: false, reason: "targetUrl must be a valid URL" };
+	}
+
+	if (options.allowPrivate) {
+		if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+			return { ok: false, reason: "targetUrl must be a valid http(s) URL" };
+		}
+		return { ok: true };
+	}
+
+	if (parsed.protocol !== "https:") {
+		return { ok: false, reason: "targetUrl must use https:// in hosted mode" };
+	}
+	if (isPrivateHost(parsed.hostname)) {
+		return {
+			ok: false,
+			reason: "targetUrl cannot point to localhost, private networks, or link-local addresses",
+		};
+	}
+	return { ok: true };
+}
+
+export function shouldAllowPrivateNotifierUrls(env: Partial<RuntimeEnv> | undefined): boolean {
+	const hosted = (env?.HOSTED_MODE ?? "").trim().toLowerCase() === "true";
+	if (!hosted) return true;
+	return (env?.ALLOW_PRIVATE_NOTIFIER_URLS ?? "").trim().toLowerCase() === "true";
+}
+
 async function signWebhookHmac(secret: string, body: string): Promise<string> {
 	const enc = new TextEncoder();
 	const key = await crypto.subtle.importKey(
@@ -125,7 +188,6 @@ export async function formatNotifierRequest(
 		return { url: notifier.targetUrl, headers, body: message };
 	}
 
-	// Default generic webhook JSON with optional HMAC-SHA256 signature.
 	const body = JSON.stringify({
 		event: "nahboard.ping",
 		timestamp: new Date().toISOString(),
@@ -147,6 +209,7 @@ export async function dispatchUserNotifiers(
 	userId: string,
 	payload: NotifierAlertPayload,
 ): Promise<NotifierDispatchSummary> {
+	const allowPrivate = shouldAllowPrivateNotifierUrls(env);
 	const rows = await db
 		.prepare(
 			`SELECT id, user_id, kind, label, target_url, secret, enabled, created_at, updated_at
@@ -172,7 +235,7 @@ export async function dispatchUserNotifiers(
 	}));
 
 	const fallbackUrl = (env.NOTIFY_WEBHOOK_URL ?? "").trim();
-	if (fallbackUrl && isValidNotifierUrl(fallbackUrl)) {
+	if (fallbackUrl && isSafeNotifierUrl(fallbackUrl, { allowPrivate }).ok) {
 		targets.push({
 			id: "env_webhook",
 			kind: "webhook",
@@ -188,6 +251,18 @@ export async function dispatchUserNotifiers(
 
 	const results = await Promise.all(
 		targets.map(async (target): Promise<NotifierDeliveryResult> => {
+			const safety = isSafeNotifierUrl(target.targetUrl, { allowPrivate });
+			if (!safety.ok) {
+				return {
+					notifierId: target.id,
+					kind: target.kind,
+					label: target.label,
+					ok: false,
+					status: 0,
+					reason: safety.reason,
+				};
+			}
+
 			try {
 				const req = await formatNotifierRequest(target, payload);
 				const res = await fetch(req.url, {

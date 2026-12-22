@@ -7,8 +7,10 @@ import type {
 	OrgAccess,
 	WorkspaceRef,
 } from "../types.ts";
-import type { DbClient } from "./db.ts";
 import { sha256Hex, slugify } from "./crypto.ts";
+import type { DbClient } from "./db.ts";
+
+export const SESSION_COOKIE_NAME = "nahboard_session";
 
 interface TokenLookupRow {
 	token_id: string;
@@ -19,6 +21,14 @@ interface TokenLookupRow {
 	display_name: string;
 }
 
+interface SessionLookupRow {
+	session_id: string;
+	user_id: string;
+	handle: string;
+	display_name: string;
+	expires_at: string;
+}
+
 interface OrgLookupRow {
 	org_id: string;
 	slug: string;
@@ -26,6 +36,9 @@ interface OrgLookupRow {
 	description: string;
 	storage_uri: string;
 	drive_url: string;
+	github_org_login: string | null;
+	allowed_email_domain: string | null;
+	shard_id: string | null;
 	role: MemberRole;
 }
 
@@ -50,10 +63,28 @@ interface ChannelLookupRow {
 	description: string;
 }
 
+export function canManageOrg(role: MemberRole): boolean {
+	return role === "owner" || role === "admin";
+}
+
 export function extractBearerToken(headerValue: string | undefined): string | null {
 	if (!headerValue) return null;
 	const match = /^Bearer\s+(\S+)$/i.exec(headerValue.trim());
 	return match ? match[1] : null;
+}
+
+export function extractCookieValue(cookieHeader: string | undefined, name: string): string | null {
+	if (!cookieHeader) return null;
+	const parts = cookieHeader.split(";");
+	for (const part of parts) {
+		const idx = part.indexOf("=");
+		if (idx === -1) continue;
+		const k = part.slice(0, idx).trim();
+		if (k === name) {
+			return decodeURIComponent(part.slice(idx + 1).trim());
+		}
+	}
+	return null;
 }
 
 export async function authenticateToken(
@@ -86,20 +117,68 @@ export async function authenticateToken(
 		userId: row.user_id,
 		handle: row.handle,
 		displayName: row.display_name,
+		authKind: "token",
+	};
+}
+
+export async function authenticateSession(
+	db: DbClient,
+	rawSessionToken: string,
+): Promise<AuthContext | null> {
+	const tokenHash = await sha256Hex(rawSessionToken);
+	const row = await db
+		.prepare(
+			`SELECT
+				s.id AS session_id,
+				u.id AS user_id,
+				u.handle AS handle,
+				u.display_name AS display_name,
+				s.expires_at AS expires_at
+			FROM web_sessions s
+			JOIN users u ON u.id = s.user_id
+			WHERE s.token_hash = ? AND s.revoked_at IS NULL
+			LIMIT 1`,
+		)
+		.bind(tokenHash)
+		.first<SessionLookupRow>();
+
+	if (!row) return null;
+	if (Date.parse(row.expires_at) <= Date.now()) return null;
+	return {
+		tokenId: row.session_id,
+		tokenLabel: "web-session",
+		tokenOrgId: null,
+		userId: row.user_id,
+		handle: row.handle,
+		displayName: row.display_name,
+		authKind: "session",
 	};
 }
 
 export const requireAuth = createMiddleware<AppBindings>(async (c, next) => {
+	const db = c.get("db");
 	const token = extractBearerToken(c.req.header("Authorization"));
-	if (!token) {
-		return c.json({ error: "Missing Authorization: Bearer <token> header" }, 401);
+	if (token) {
+		const auth = await authenticateToken(db, token);
+		if (!auth) {
+			return c.json({ error: "Invalid or revoked API token" }, 401);
+		}
+		c.set("auth", auth);
+		await next();
+		return;
 	}
-	const auth = await authenticateToken(c.get("db"), token);
-	if (!auth) {
-		return c.json({ error: "Invalid or revoked API token" }, 401);
+
+	const sessionCookie = extractCookieValue(c.req.header("Cookie"), SESSION_COOKIE_NAME);
+	if (sessionCookie) {
+		const auth = await authenticateSession(db, sessionCookie);
+		if (auth) {
+			c.set("auth", auth);
+			await next();
+			return;
+		}
 	}
-	c.set("auth", auth);
-	await next();
+
+	return c.json({ error: "Missing Authorization: Bearer <token> header" }, 401);
 });
 
 // Accepts either an organization ID (org_...) or slug (e.g. acme) and verifies membership + token scope.
@@ -118,6 +197,9 @@ export async function resolveOrgAccess(
 				o.description AS description,
 				o.storage_uri AS storage_uri,
 				o.drive_url AS drive_url,
+				o.github_org_login AS github_org_login,
+				o.allowed_email_domain AS allowed_email_domain,
+				o.shard_id AS shard_id,
 				om.role AS role
 			FROM organizations o
 			JOIN org_members om ON om.org_id = o.id AND om.user_id = ?
@@ -147,6 +229,9 @@ export async function resolveOrgAccess(
 			orgDescription: row.description,
 			storageUri,
 			driveUrl: storageUri,
+			githubOrgLogin: row.github_org_login ?? "",
+			allowedEmailDomain: row.allowed_email_domain ?? "",
+			shardId: row.shard_id || "primary",
 			role: row.role,
 		},
 	};

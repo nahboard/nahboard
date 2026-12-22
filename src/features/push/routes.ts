@@ -13,11 +13,13 @@ import { scanForSecrets } from "../../lib/guardrails.ts";
 import { logEvent } from "../../lib/log.ts";
 import {
 	dispatchUserNotifiers,
-	isValidNotifierUrl,
+	isSafeNotifierUrl,
+	shouldAllowPrivateNotifierUrls,
 	VALID_NOTIFIER_KINDS,
 	type NotifierDispatchSummary,
 	type UserNotifierRow,
 } from "../../lib/notifiers.ts";
+import { isHostedMode, PLAN_DEFINITIONS, userHasFeatureInAnyOrg } from "../../lib/plans.ts";
 import {
 	markSlackPingResolved,
 	postPingReplyToSlack,
@@ -251,6 +253,19 @@ pushRoutes.post("/api/push/devices", requireAuth, async (c) => {
 	}
 
 	const db = c.get("db");
+	if (isHostedMode(c.env)) {
+		const hasApns = await userHasFeatureInAnyOrg(db, c.env, auth.userId, "apnsPush");
+		if (!hasApns) {
+			return c.json(
+				{
+					error: "Managed APNs push notifications require a Pro or Team plan in hosted mode.",
+					code: "FEATURE_REQUIRED",
+					feature: "apnsPush",
+				},
+				402,
+			);
+		}
+	}
 	const now = new Date().toISOString();
 	const existing = await db
 		.prepare("SELECT id FROM push_devices WHERE device_token = ? LIMIT 1")
@@ -396,8 +411,48 @@ pushRoutes.post("/api/notifiers", requireAuth, async (c) => {
 	if (!VALID_NOTIFIER_KINDS.has(kind)) {
 		return c.json({ error: "kind must be one of: webhook, slack, discord, ntfy" }, 400);
 	}
-	if (!targetUrl || !isValidNotifierUrl(targetUrl)) {
-		return c.json({ error: "targetUrl must be a valid http(s) URL" }, 400);
+	if (!targetUrl) {
+		return c.json({ error: "targetUrl is required" }, 400);
+	}
+	const urlCheck = isSafeNotifierUrl(targetUrl, {
+		allowPrivate: shouldAllowPrivateNotifierUrls(c.env),
+	});
+	if (!urlCheck.ok) {
+		return c.json({ error: urlCheck.reason, code: "INVALID_NOTIFIER_URL" }, 400);
+	}
+
+	if (isHostedMode(c.env)) {
+		const countRow = await db
+			.prepare("SELECT COUNT(*) AS cnt FROM user_notifiers WHERE user_id = ?")
+			.bind(auth.userId)
+			.first<{ cnt: number }>();
+		const hasPaid = await userHasFeatureInAnyOrg(db, c.env, auth.userId, "apnsPush");
+		const maxNotifiers = hasPaid
+			? (PLAN_DEFINITIONS.pro.maxNotifiersPerUser ?? 20)
+			: (PLAN_DEFINITIONS.free.maxNotifiersPerUser ?? 3);
+		if (Number(countRow?.cnt ?? 0) >= maxNotifiers) {
+			return c.json(
+				{
+					error: `Maximum of ${maxNotifiers} notifiers reached for your account. Upgrade to Pro for more.`,
+					code: "QUOTA_EXCEEDED",
+				},
+				402,
+			);
+		}
+	}
+	const quotaGuard = c.get("quotaGuard");
+	if (quotaGuard) {
+		const guard = await quotaGuard({
+			action: "notifier.create",
+			userId: auth.userId,
+			env: c.env,
+		});
+		if (!guard.allowed) {
+			return c.json(
+				{ error: guard.error ?? "Quota exceeded", code: guard.code },
+				guard.status ?? 402,
+			);
+		}
 	}
 
 	const now = new Date().toISOString();

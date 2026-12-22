@@ -10,6 +10,7 @@ import {
 import { newId, sha256Hex, timingSafeEqual } from "../../lib/crypto.ts";
 import { scanForSecrets } from "../../lib/guardrails.ts";
 import { logEvent } from "../../lib/log.ts";
+import { formatBytes, getOrgPlan, getOrgUsage, isHostedMode } from "../../lib/plans.ts";
 import { buildSender, formatAttribution, formatLocation } from "../entries/routes.ts";
 
 export const ingestRoutes = new Hono<AppBindings>();
@@ -120,6 +121,42 @@ async function handleSnippetIngest(c: Context<AppBindings>): Promise<Response> {
 
 	if (!rawBody) {
 		return c.json({ error: "Snippet body cannot be empty" }, 400);
+	}
+
+	const plan = await getOrgPlan(db, c.env, wsRow.org_id);
+	const bodyBytes = new TextEncoder().encode(rawBody).byteLength;
+	if (bodyBytes > plan.limits.maxSnippetBytes) {
+		return c.json(
+			{
+				error: `Snippet body exceeds max size of ${formatBytes(plan.limits.maxSnippetBytes)} on the ${plan.limits.label} plan`,
+				maxBytes: plan.limits.maxSnippetBytes,
+			},
+			413,
+		);
+	}
+	if (isHostedMode(c.env)) {
+		const usage = await getOrgUsage(db, wsRow.org_id);
+		if (plan.limits.maxEntries !== null && usage.entryCount >= plan.limits.maxEntries) {
+			return c.json(
+				{
+					error: `Organization entry limit (${plan.limits.maxEntries.toLocaleString()} entries) reached on the ${plan.limits.label} plan.`,
+					code: "QUOTA_EXCEEDED",
+				},
+				402,
+			);
+		}
+		if (
+			plan.limits.maxTextBytes !== null &&
+			usage.textBytes + bodyBytes > plan.limits.maxTextBytes
+		) {
+			return c.json(
+				{
+					error: `Organization searchable text limit (${formatBytes(plan.limits.maxTextBytes)}) exceeded on the ${plan.limits.label} plan.`,
+					code: "QUOTA_EXCEEDED",
+				},
+				402,
+			);
+		}
 	}
 	if (!title) {
 		title = `Snippet (${new Date().toISOString().slice(0, 10)})`;

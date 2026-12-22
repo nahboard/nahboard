@@ -5,6 +5,7 @@ import { newId } from "../../lib/crypto.ts";
 import type { DbClient, DbPreparedStatement } from "../../lib/db.ts";
 import { scanForSecrets } from "../../lib/guardrails.ts";
 import { logEvent } from "../../lib/log.ts";
+import { getOrgPlan } from "../../lib/plans.ts";
 import {
 	autoMapSlackUsers,
 	buildSlackAppManifest,
@@ -376,6 +377,19 @@ slackIntegrationRoutes.put("/api/orgs/:orgRef/integrations/slack", requireAuth, 
 	}
 	if (resolved.access.role !== "owner") {
 		return c.json({ error: "Only organization owners can configure Slack integrations" }, 403);
+	}
+
+	const plan = await getOrgPlan(db, c.env, resolved.access.orgId);
+	if (!plan.limits.features.slackBridge) {
+		return c.json(
+			{
+				error:
+					"Managed two-way Slack App integration requires the Pro or Team plan in hosted mode.",
+				code: "FEATURE_REQUIRED",
+				feature: "slackBridge",
+			},
+			402,
+		);
 	}
 
 	const input = await c.req.json<PutSlackConfigBody>().catch(() => ({}) as PutSlackConfigBody);

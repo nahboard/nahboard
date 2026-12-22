@@ -1,0 +1,41 @@
+# CrossCheck review checks for Nahboard (https://cross-check.dev/docs/cross-check-yaml).
+# High-stakes invariants enforced on PR diffs. Checks are read from the PR's head commit.
+version: 1
+checks:
+  - name: no-secrets-or-credentials-in-repo
+    description: |
+      Fail only on a real credential value added in the diff: an API key, access token, password,
+      webhook signing secret, or private key with its actual value (for example a string starting
+      sk-, ghp_, xoxb-, whsec_, nhb_, or a PEM block), or real .env / .dev.vars content. Names are
+      not secrets: env var names, identifiers, file paths, placeholders, and clearly fake test
+      fixtures pass.
+    severity: high
+
+  - name: schema-changes-are-new-migrations
+    description: |
+      Applies when the PR changes the D1/SQLite schema. The change must be a new numbered SQL file
+      in migrations/. Fail on an edit to an existing migration file (0001-0009 or any previously
+      committed migration), or on a schema change made outside migrations/.
+    severity: high
+
+  - name: hosted-quotas-and-auth-boundaries-enforced
+    description: |
+      Applies to API routes under src/features/. Org-scoped routes must verify membership and token
+      scope via resolveOrgAccess. Blob uploads and downloads must require auth and keep the blobs
+      metadata table in sync with storage usage. In hosted mode, notifier URL validation must keep
+      SSRF protections against loopback, link-local, and private RFC1918 targets.
+    severity: high
+
+  - name: oss-self-hosted-mode-stays-ungated
+    description: |
+      When HOSTED_MODE is unset or false, self-hosted deployments must never require OAuth, Stripe,
+      or enforce hosted Free-tier seat, storage, entry, retention, or polling limits. Fail if a
+      change makes hosted billing or OAuth mandatory for self-hosted Node/Docker/Workers setups.
+    severity: high
+
+  - name: runtime-agnostic-worker-and-node
+    description: |
+      Files under src/ run on both Cloudflare Workers and Node 22/24. Fail if code under src/
+      imports node:* built-ins or Node-only packages instead of Web standard APIs (fetch,
+      crypto.subtle, Web Streams).
+    severity: medium

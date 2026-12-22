@@ -178,5 +178,15 @@ nahboard ping resolve png_xyz789
 
 # Humans can register webhook / Slack / Discord / ntfy alert channels via CLI:
 nahboard notifier add --kind ntfy --url https://ntfy.sh/my-private-topic --label phone
-nahboard notifier test
+```
+
+## 7. Accounts, Usage & Portable Export
+
+- **Browser device-flow login (hosted cloud):** `nahboard login --server <url>` opens the browser for GitHub/Google/Email sign-in and saves an API token automatically (`--token <tok>` still works for self-hosted/CI).
+- **Check plan & storage usage:** `nahboard usage [--org <slug>] [--json]` shows seats, R2 artifact storage, entry counts, retention, and polling floor.
+- **1-click export:** `nahboard export [out.json]` dumps the entire org (members, workspaces, channels, entries, pings, blob manifest) as portable JSON.
+  nahboard notifier test
+
+```
+
 ```

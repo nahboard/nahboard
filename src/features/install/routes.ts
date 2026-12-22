@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import type { AppBindings } from "../../types.ts";
+import { isHostedMode } from "../../lib/plans.ts";
 
 export interface InstallAssets {
 	cliScript: string;
@@ -33,6 +34,9 @@ export function createInstallRoutes(assets: InstallAssets) {
 
 	installRoutes.get("/install.sh", (c) => {
 		const origin = new URL(c.req.url).origin;
+		const nextStep = isHostedMode(c.env)
+			? `echo "Next: run 'nahboard login --server $SERVER' (opens browser for GitHub/Google/Email sign-in)"`
+			: `echo "Next: run 'nahboard login --server $SERVER --token <your-token>' or 'nahboard signup --server $SERVER --handle <name> --signup-code <code>'"`;
 		const script = [
 			"#!/bin/sh",
 			"set -eu",
@@ -59,7 +63,7 @@ export function createInstallRoutes(assets: InstallAssets) {
 			'		echo "Note: add $BIN_DIR to your PATH (e.g. export PATH=\\"$BIN_DIR:\\$PATH\\")"',
 			"		;;",
 			"esac",
-			`echo "Next: run 'nahboard login --server $SERVER --token <your-token>' or 'nahboard signup --server $SERVER --handle <name> --signup-code <code>'"`,
+			nextStep,
 			"",
 		].join("\n");
 

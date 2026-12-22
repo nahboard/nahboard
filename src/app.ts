@@ -1,6 +1,8 @@
 import { Hono } from "hono";
-import type { AppBindings, RuntimeEnv } from "./types.ts";
+import type { AppBindings, QuotaGuardFn, ResolveOrgDbFn, RuntimeEnv } from "./types.ts";
 import { accountRoutes } from "./features/accounts/routes.ts";
+import { authRoutes } from "./features/auth/routes.ts";
+import { billingRoutes } from "./features/billing/routes.ts";
 import { blobRoutes } from "./features/blobs/routes.ts";
 import { channelRoutes } from "./features/channels/routes.ts";
 import { entryRoutes } from "./features/entries/routes.ts";
@@ -14,6 +16,8 @@ import { renderAppHtml } from "./features/ui/page.ts";
 import { workspaceRoutes } from "./features/workspaces/routes.ts";
 import type { DbClient } from "./lib/db.ts";
 import { logEvent } from "./lib/log.ts";
+import { getAuthProviderFlags } from "./lib/oauth.ts";
+import { isHostedMode } from "./lib/plans.ts";
 import { resolveBlobStore, type BlobStore } from "./lib/storage.ts";
 
 export interface CreateAppOptions {
@@ -22,6 +26,8 @@ export interface CreateAppOptions {
 	env?: Partial<RuntimeEnv>;
 	cliScript?: string;
 	skillMd?: string;
+	resolveOrgDb?: ResolveOrgDbFn;
+	quotaGuard?: QuotaGuardFn;
 }
 
 const DEFAULT_CORS_ORIGINS = [
@@ -65,7 +71,8 @@ export function createApp(options: CreateAppOptions = {}) {
 	app.use("*", async (c, next) => {
 		// Merge injected Node/test env with per-request Workers env bindings.
 		if (options.env) {
-			const targetEnv = (c.env ?? {}) as Partial<RuntimeEnv>;
+			const targetEnv = (c.env ??
+				((c as unknown as { env: Partial<RuntimeEnv> }).env = {})) as Partial<RuntimeEnv>;
 			for (const [k, v] of Object.entries(options.env)) {
 				if (targetEnv[k as keyof RuntimeEnv] === undefined && v !== undefined) {
 					(targetEnv as Record<string, unknown>)[k] = v;
@@ -76,6 +83,12 @@ export function createApp(options: CreateAppOptions = {}) {
 		const db = options.db ?? c.env?.DB;
 		if (db) {
 			c.set("db", db);
+		}
+		if (options.resolveOrgDb) {
+			c.set("resolveOrgDb", options.resolveOrgDb);
+		}
+		if (options.quotaGuard) {
+			c.set("quotaGuard", options.quotaGuard);
 		}
 		const blobStore = resolveBlobStore((c.env ?? {}) as RuntimeEnv, options.blobStore);
 		c.set("blobStore", blobStore);
@@ -117,19 +130,25 @@ export function createApp(options: CreateAppOptions = {}) {
 
 	app.get("/api/health", (c) => {
 		const store = c.get("blobStore");
+		const mergedEnv = (c.env ?? options.env ?? {}) as Partial<RuntimeEnv>;
 		return c.json({
 			ok: true,
 			service: "nahboard",
-			signupCodeRequired: Boolean((c.env?.SIGNUP_CODE ?? options.env?.SIGNUP_CODE ?? "").trim()),
+			hostedMode: isHostedMode(mergedEnv),
+			authProviders: getAuthProviderFlags(mergedEnv),
+			signupCodeRequired: Boolean((mergedEnv.SIGNUP_CODE ?? "").trim()),
 			storage: {
 				driver: store.driver,
 				uploadsEnabled: store.enabled,
+				presignEnabled: Boolean(store.supportsPresign),
 				maxBytes: store.maxBytes,
 			},
 		});
 	});
 
 	app.route("/", accountRoutes);
+	app.route("/", authRoutes);
+	app.route("/", billingRoutes);
 	app.route("/", orgRoutes);
 	app.route("/", workspaceRoutes);
 	app.route("/", channelRoutes);

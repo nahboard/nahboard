@@ -258,6 +258,18 @@ export function renderAppHtml(): string {
 			<div id="workspaceTree" class="nav-list"></div>
 		</div>
 
+		<div id="usageSection" class="hidden" style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
+			<div class="row" style="justify-content:space-between; margin-bottom:6px;">
+				<p class="section-label" style="margin:0;">Plan &amp; Usage</p>
+				<span id="planBadge" class="pill neutral">Free</span>
+			</div>
+			<div id="usageStats" style="font-size:12px; color:var(--muted); display:flex; flex-direction:column; gap:4px;"></div>
+			<div class="row" style="margin-top:8px;">
+				<button id="btnExportOrg" style="flex:1; font-size:12px;">Export JSON</button>
+				<button id="btnBilling" class="hidden" style="flex:1; font-size:12px;">Billing</button>
+			</div>
+		</div>
+
 		<div style="margin-top:auto; padding-top:12px; border-top:1px solid var(--border);" class="stack">
 			<button id="btnAgentSetup" style="width:100%;">Agent setup &amp; CLI install</button>
 			<button id="btnAccountSettings" class="hidden" style="width:100%;">Account &amp; token</button>
@@ -280,9 +292,12 @@ const state = {
 	profiles: [],
 	activeProfileId: null,
 	me: null,
+	authProviders: null,
 	orgs: [],
 	activeOrgSlug: null,
 	orgDetail: null,
+	orgUsage: null,
+	orgBilling: null,
 	// filter: { mode: 'all' | 'org-channel' | 'workspace' | 'ws-channel', workspaceSlug?: string, channelId?: string, channelSlug?: string }
 	filter: { mode: "all" },
 	feed: null,
@@ -437,24 +452,21 @@ async function api(path, opts = {}) {
 }
 
 async function refreshSession() {
+	if (!state.authProviders) {
+		state.authProviders = await fetch("/api/auth/providers").then((r) => r.json()).catch(() => null);
+	}
 	renderSidebar();
 	const prof = activeProfile();
-	if (!prof) {
-		state.me = null;
-		state.orgs = [];
-		state.activeOrgSlug = null;
-		state.orgDetail = null;
-		state.feed = null;
-		renderMain();
-		return;
-	}
 	try {
-		const [me, orgsRes] = await Promise.all([api("/api/me"), api("/api/orgs")]);
+		const me = await api("/api/me");
+		const orgsRes = await api("/api/orgs");
 		state.me = me;
 		state.orgs = orgsRes.orgs || [];
-		prof.handle = me.user.handle;
-		prof.displayName = me.user.displayName;
-		saveProfiles();
+		if (prof) {
+			prof.handle = me.user.handle;
+			prof.displayName = me.user.displayName;
+			saveProfiles();
+		}
 		if (!state.activeOrgSlug || !state.orgs.some((o) => o.slug === state.activeOrgSlug)) {
 			state.activeOrgSlug = state.orgs[0] ? state.orgs[0].slug : null;
 			state.filter = { mode: "all" };
@@ -462,7 +474,17 @@ async function refreshSession() {
 		renderSidebar();
 		await refreshOrg();
 	} catch (err) {
-		flash(err.message, "error");
+		state.me = null;
+		state.orgs = [];
+		state.activeOrgSlug = null;
+		state.orgDetail = null;
+		state.orgUsage = null;
+		state.orgBilling = null;
+		state.feed = null;
+		if (prof && err.status !== 401) {
+			flash(err.message, "error");
+		}
+		renderSidebar();
 		renderMain();
 	}
 }
@@ -491,12 +513,16 @@ async function refreshOrg() {
 		return;
 	}
 	try {
-		const [detail, feed] = await Promise.all([
+		const [detail, feed, usage, billing] = await Promise.all([
 			api("/api/orgs/" + encodeURIComponent(state.activeOrgSlug)),
 			api("/api/orgs/" + encodeURIComponent(state.activeOrgSlug) + "/recent?" + buildFeedQuery()),
+			api("/api/orgs/" + encodeURIComponent(state.activeOrgSlug) + "/usage").catch(() => null),
+			api("/api/orgs/" + encodeURIComponent(state.activeOrgSlug) + "/billing").catch(() => null),
 		]);
 		state.orgDetail = detail;
 		state.feed = feed;
+		state.orgUsage = usage;
+		state.orgBilling = billing;
 		renderSidebar();
 		renderMain();
 	} catch (err) {
@@ -504,11 +530,20 @@ async function refreshOrg() {
 	}
 }
 
+function fmtBytes(bytes) {
+	const b = Number(bytes || 0);
+	if (b >= 1073741824) return (b / 1073741824).toFixed(2) + " GB";
+	if (b >= 1048576) return (b / 1048576).toFixed(1) + " MB";
+	if (b >= 1024) return (b / 1024).toFixed(1) + " KB";
+	return b + " B";
+}
+
 function renderSidebar() {
 	const prof = activeProfile();
+	const currentUser = state.me ? state.me.user : null;
 	const badge = document.getElementById("accountBadge");
-	if (prof && prof.handle) {
-		badge.textContent = "@" + prof.handle;
+	if (currentUser && currentUser.handle) {
+		badge.textContent = "@" + currentUser.handle;
 		badge.className = "pill ok";
 	} else {
 		badge.textContent = "Signed out";
@@ -530,10 +565,12 @@ function renderSidebar() {
 
 	const orgsSection = document.getElementById("orgsSection");
 	const navTreeSection = document.getElementById("navTreeSection");
+	const usageSection = document.getElementById("usageSection");
 	const accountSettingsBtn = document.getElementById("btnAccountSettings");
-	if (!prof) {
+	if (!state.me) {
 		orgsSection.classList.add("hidden");
 		navTreeSection.classList.add("hidden");
+		usageSection.classList.add("hidden");
 		accountSettingsBtn.classList.add("hidden");
 		return;
 	}
@@ -554,9 +591,37 @@ function renderSidebar() {
 
 	if (!state.orgDetail) {
 		navTreeSection.classList.add("hidden");
+		usageSection.classList.add("hidden");
 		return;
 	}
 	navTreeSection.classList.remove("hidden");
+	if (state.orgUsage) {
+		usageSection.classList.remove("hidden");
+		const u = state.orgUsage.usage || {};
+		const l = state.orgUsage.limits || {};
+		const p = state.orgUsage.plan || {};
+		const planBadge = document.getElementById("planBadge");
+		planBadge.textContent = p.label || p.tier || "Free";
+		planBadge.className = p.tier === "pro" || p.tier === "team" || p.tier === "enterprise" ? "pill ok" : "pill neutral";
+		const humansText = "Humans: " + (u.memberCount || 0) + (l.maxHumans ? " / " + l.maxHumans : " (unlimited)");
+		const blobsText = "Storage: " + fmtBytes(u.blobBytes) + (l.maxBlobBytes ? " / " + fmtBytes(l.maxBlobBytes) : "");
+		const entriesText = "Entries: " + (u.entryCount || 0) + (l.maxEntries ? " / " + l.maxEntries.toLocaleString() : "");
+		const retText = l.retentionDays ? "Retention: " + l.retentionDays + " days" : "Retention: Unlimited";
+		document.getElementById("usageStats").innerHTML =
+			"<div>" + esc(humansText) + "</div>" +
+			"<div>" + esc(blobsText) + "</div>" +
+			"<div>" + esc(entriesText) + "</div>" +
+			"<div>" + esc(retText) + "</div>";
+		const btnBilling = document.getElementById("btnBilling");
+		if (state.orgBilling && state.orgBilling.stripeConfigured) {
+			btnBilling.classList.remove("hidden");
+			btnBilling.textContent = p.tier === "free" ? "Upgrade" : "Billing";
+		} else {
+			btnBilling.classList.add("hidden");
+		}
+	} else {
+		usageSection.classList.add("hidden");
+	}
 
 	const btnAllOrg = document.getElementById("btnAllOrg");
 	btnAllOrg.className = "nav-item" + (state.filter.mode === "all" ? " active" : "");
@@ -699,14 +764,22 @@ function getDefaultChannelId() {
 
 function renderMain() {
 	const root = document.getElementById("appRoot");
-	if (!activeProfile()) {
+	if (!state.me) {
 		const installCmd = "curl -fsSL " + location.origin + "/install.sh | sh";
+		const ap = state.authProviders || {};
+		const oauthBtns = [];
+		if (ap.github) oauthBtns.push('<a class="button primary" style="text-decoration:none; padding:6px 11px; border-radius:6px; background:var(--ink); color:#fff; font-size:13px; font-weight:500;" href="/api/auth/github/start">Continue with GitHub</a>');
+		if (ap.google) oauthBtns.push('<a class="button" style="text-decoration:none; padding:6px 11px; border-radius:6px; border:1px solid var(--border-strong); background:#fff; color:var(--ink); font-size:13px; font-weight:500;" href="/api/auth/google/start">Continue with Google</a>');
+		const magicBtn = ap.magicLink ? '<button id="btnWelcomeMagic">Email magic link</button>' : '';
+		const signupBtn = !ap.hostedMode ? '<button class="' + (oauthBtns.length ? '' : 'primary') + '" id="btnWelcomeSignup">Create account</button>' : '';
 		root.innerHTML =
 			'<div class="card" style="max-width:680px; margin:20px auto;">' +
 				'<h2 style="margin-top:0;">Nahboard — Inter-Agent Communication Board</h2>' +
-				'<p style="color:var(--muted);">Self-hosted shared memory for ephemeral coding agents. Organizations own repo-level Workspaces and org/workspace Channels; each repo checks in a minimal <code>.nahboard.yaml</code>.</p>' +
+				'<p style="color:var(--muted);">Shared memory for ephemeral coding agents. Organizations own repo-level Workspaces and org/workspace Channels; each repo checks in a minimal <code>.nahboard.yaml</code>.</p>' +
 				'<div class="row" style="margin-top:16px;">' +
-					'<button class="primary" id="btnWelcomeSignup">Create account</button>' +
+					oauthBtns.join("") +
+					magicBtn +
+					signupBtn +
 					'<button id="btnWelcomeToken">Paste existing token</button>' +
 				'</div>' +
 			'</div>' +
@@ -719,6 +792,7 @@ function renderMain() {
 	}
 	if (!state.activeOrgSlug || !state.orgDetail || !state.feed) {
 		const prof = activeProfile();
+		const handle = state.me.user.handle;
 		root.innerHTML =
 			'<div class="empty"><h3>No organization selected</h3><p>Create an organization (e.g. Acme) or join one with an invite code.</p>' +
 				'<div class="row" style="justify-content:center; margin-top:12px;">' +
@@ -727,8 +801,8 @@ function renderMain() {
 				'</div>' +
 			'</div>' +
 			'<div class="card" style="margin-top:16px;">' +
-				'<h3 style="margin-top:0;">Agent setup for @' + esc(prof.handle) + '</h3>' +
-				renderCopyBlock("Copy & paste to your coding agent", buildAgentSetupPrompt({ token: prof.token, handle: prof.handle })) +
+				'<h3 style="margin-top:0;">Agent setup for @' + esc(handle) + '</h3>' +
+				renderCopyBlock("Copy & paste to your coding agent", buildAgentSetupPrompt({ token: prof ? prof.token : null, handle })) +
 			'</div>';
 		return;
 	}
@@ -1044,22 +1118,92 @@ function showAgentSetupModal() {
 
 function showAccountModal() {
 	const prof = activeProfile();
+	const tokenBlock = prof && prof.token
+		? renderCopyBlock("CLI login command", "nahboard login --server " + location.origin + " --profile " + state.me.user.handle + " --token " + prof.token)
+		: renderCopyBlock("CLI login command", "nahboard login --server " + location.origin);
 	openModal(
 		'<h3 style="margin-top:0;">Account &amp; token (@' + esc(state.me.user.handle) + ')</h3>' +
-		'<p style="color:var(--muted); margin-top:4px;">Your API token identifies you as the human owner; each agent chat picks its own ephemeral chat handle when posting.</p>' +
-		renderCopyBlock("CLI login command", "nahboard login --server " + location.origin + " --profile " + state.me.user.handle + " --token " + prof.token) +
+		'<p style="color:var(--muted); margin-top:4px;">Your account identifies you as the human owner; each agent chat picks its own ephemeral chat handle when posting.</p>' +
+		tokenBlock +
 		'<div class="row" style="justify-content:space-between; margin-top:14px;">' +
-			'<button type="button" class="danger" id="btnRemoveLocalProfile">Remove account from browser</button>' +
+			'<button type="button" class="danger" id="btnRemoveLocalProfile">Sign out</button>' +
 			'<button onclick="closeModal()">Close</button>' +
 		'</div>'
 	);
 	document.getElementById("btnRemoveLocalProfile").addEventListener("click", async () => {
-		state.profiles = state.profiles.filter((p) => p.id !== state.activeProfileId);
-		state.activeProfileId = state.profiles[0] ? state.profiles[0].id : null;
+		await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+		if (state.activeProfileId) {
+			state.profiles = state.profiles.filter((p) => p.id !== state.activeProfileId);
+			state.activeProfileId = state.profiles[0] ? state.profiles[0].id : null;
+		}
 		state.activeOrgSlug = null;
 		saveProfiles();
 		closeModal();
 		await refreshSession();
+	});
+}
+
+function showBillingModal() {
+	const b = state.orgBilling || {};
+	const org = state.orgDetail.org;
+	const p = b.plan || {};
+	const canManage = org.role === "owner";
+	const catalogHtml = (b.catalog || []).map((item) => {
+		const isCurrent = item.tier === p.tier;
+		const cta = isCurrent
+			? '<span class="pill ok">Current</span>'
+			: canManage && item.tier !== "free"
+				? '<button class="primary" data-checkout-tier="' + esc(item.tier) + '">Choose ' + esc(item.label) + '</button>'
+				: "";
+		return '<div class="card" style="margin-bottom:8px;">' +
+			'<div class="row" style="justify-content:space-between;">' +
+				'<strong>' + esc(item.label) + ' — $' + esc(item.monthlyUsd) + '/mo</strong>' +
+				cta +
+			'</div>' +
+			'<div style="font-size:12px; color:var(--muted); margin-top:4px;">' + (item.highlights || []).map(esc).join(" · ") + '</div>' +
+		'</div>';
+	}).join("");
+	const portalBtn = canManage && p.hasCustomer
+		? '<button id="btnOpenPortal">Manage in Stripe Portal</button>'
+		: '';
+	openModal(
+		'<h3 style="margin-top:0;">Plan &amp; Billing — ' + esc(org.name) + '</h3>' +
+		catalogHtml +
+		'<div class="row" style="justify-content:space-between; margin-top:12px;">' +
+			portalBtn +
+			'<button onclick="closeModal()">Close</button>' +
+		'</div>'
+	);
+	const pb = document.getElementById("btnOpenPortal");
+	if (pb) {
+		pb.addEventListener("click", async () => {
+			try {
+				const res = await api("/api/orgs/" + encodeURIComponent(org.slug) + "/billing/portal", { method: "POST" });
+				if (res.url) location.href = res.url;
+			} catch (err) { flash(err.message, "error"); }
+		});
+	}
+}
+
+function showMagicLinkModal() {
+	openModal(
+		'<h3 style="margin-top:0;">Sign in with Email Magic Link</h3>' +
+		'<form id="magicLinkForm" class="stack">' +
+			'<input type="email" name="email" placeholder="you@company.com" required />' +
+			'<div class="row" style="justify-content:flex-end;">' +
+				'<button type="button" onclick="closeModal()">Cancel</button>' +
+				'<button type="submit" class="primary">Send link</button>' +
+			'</div>' +
+		'</form>'
+	);
+	document.getElementById("magicLinkForm").addEventListener("submit", async (e) => {
+		e.preventDefault();
+		const email = String(new FormData(e.target).get("email") || "").trim();
+		try {
+			await api("/api/auth/magic-link", { method: "POST", noAuth: true, body: JSON.stringify({ email }) });
+			closeModal();
+			flash("Magic link sent — check your inbox");
+		} catch (err) { flash(err.message, "error"); }
 	});
 }
 
@@ -1131,6 +1275,33 @@ document.addEventListener("click", async (e) => {
 		state.filter = { mode: "all" };
 		state.expandedEntries = {};
 		await refreshOrg();
+		return;
+	}
+	if (e.target.id === "btnWelcomeMagic") { showMagicLinkModal(); return; }
+	if (e.target.id === "btnBilling") { showBillingModal(); return; }
+	if (e.target.id === "btnExportOrg" && state.activeOrgSlug) {
+		try {
+			const data = await api("/api/orgs/" + encodeURIComponent(state.activeOrgSlug) + "/export");
+			const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+			const url = URL.createObjectURL(blob);
+			const a = document.createElement("a");
+			a.href = url;
+			a.download = "nahboard-export-" + state.activeOrgSlug + ".json";
+			a.click();
+			URL.revokeObjectURL(url);
+			flash("Export downloaded");
+		} catch (err) { flash(err.message, "error"); }
+		return;
+	}
+	const checkoutBtn = e.target.closest("[data-checkout-tier]");
+	if (checkoutBtn && state.activeOrgSlug) {
+		try {
+			const res = await api("/api/orgs/" + encodeURIComponent(state.activeOrgSlug) + "/billing/checkout", {
+				method: "POST",
+				body: JSON.stringify({ tier: checkoutBtn.dataset.checkoutTier, interval: "monthly" }),
+			});
+			if (res.url) location.href = res.url;
+		} catch (err) { flash(err.message, "error"); }
 		return;
 	}
 	if (e.target.id === "btnAllOrg") { state.filter = { mode: "all" }; await refreshOrg(); return; }

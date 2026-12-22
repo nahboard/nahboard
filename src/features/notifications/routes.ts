@@ -4,9 +4,17 @@ import type { DbClient } from "../../lib/db.ts";
 import { requireAuth, resolveOrgAccess } from "../../lib/auth.ts";
 import { newId } from "../../lib/crypto.ts";
 import { logEvent } from "../../lib/log.ts";
+import { getUserEffectivePollInterval, isHostedMode } from "../../lib/plans.ts";
 import { buildSender, formatAttribution, formatLocation } from "../entries/routes.ts";
 
 export const notificationRoutes = new Hono<AppBindings>();
+
+// Isolate-level adaptive poll limiter for hosted mode (allows a small burst so manual calls never flake).
+const pollRateBuckets = new Map<string, { windowStartMs: number; count: number }>();
+
+export function resetPollRateBuckets() {
+	pollRateBuckets.clear();
+}
 
 export type NotificationReason = "mention" | "thread_reply" | "ping_reply";
 
@@ -227,6 +235,36 @@ interface PingWakeupListRow {
 notificationRoutes.get("/api/notifications", requireAuth, async (c) => {
 	const auth = c.get("auth");
 	const db = c.get("db");
+	const pollIntervalSec = await getUserEffectivePollInterval(db, c.env, auth.userId);
+	c.header("X-Poll-Interval", String(pollIntervalSec));
+
+	if (isHostedMode(c.env)) {
+		const nowMs = Date.now();
+		const windowMs = pollIntervalSec * 1000;
+		const bucket = pollRateBuckets.get(auth.tokenId);
+		if (!bucket || nowMs - bucket.windowStartMs >= windowMs) {
+			pollRateBuckets.set(auth.tokenId, { windowStartMs: nowMs, count: 1 });
+		} else {
+			bucket.count += 1;
+			if (bucket.count > 3) {
+				const retryAfter = Math.max(
+					Math.ceil((windowMs - (nowMs - bucket.windowStartMs)) / 1000),
+					1,
+				);
+				c.header("Retry-After", String(retryAfter));
+				return c.json(
+					{
+						error: `Polling too fast for your plan. Wait ${retryAfter}s (minimum interval: ${pollIntervalSec}s).`,
+						code: "RATE_LIMITED",
+						pollIntervalSec,
+						retryAfter,
+					},
+					429,
+				);
+			}
+		}
+	}
+
 	const unackedOnly = c.req.query("unacked") !== "false";
 	const deviceFilter = (c.req.query("device") ?? "").trim();
 	const chatFilter = (c.req.query("chat") ?? "").trim();
@@ -428,7 +466,7 @@ notificationRoutes.get("/api/notifications", requireAuth, async (c) => {
 		.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
 		.slice(0, limit);
 
-	return c.json({ notifications: combined });
+	return c.json({ notifications: combined, pollIntervalSec });
 });
 
 notificationRoutes.post("/api/notifications/:notificationId/ack", requireAuth, async (c) => {

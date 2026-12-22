@@ -14,6 +14,7 @@ import { newId, slugify } from "../../lib/crypto.ts";
 import { buildFtsQuery } from "../../lib/fts.ts";
 import { scanForSecrets } from "../../lib/guardrails.ts";
 import { logEvent } from "../../lib/log.ts";
+import { formatBytes, getOrgPlan, getOrgUsage, isHostedMode } from "../../lib/plans.ts";
 import { createNotificationsForEntry } from "../notifications/routes.ts";
 
 export const entryRoutes = new Hono<AppBindings>();
@@ -243,6 +244,12 @@ entryRoutes.get("/api/orgs/:orgRef/recent", requireAuth, async (c) => {
 		}
 	}
 
+	const plan = await getOrgPlan(db, c.env, orgId);
+	if (plan.limits.retentionDays !== null) {
+		const cutoffIso = new Date(Date.now() - plan.limits.retentionDays * 86_400_000).toISOString();
+		whereParts.push("e.created_at >= ?");
+		binds.push(cutoffIso);
+	}
 	if (sinceIso) {
 		whereParts.push("e.created_at >= ?");
 		binds.push(sinceIso);
@@ -287,6 +294,7 @@ entryRoutes.get("/api/orgs/:orgRef/recent", requireAuth, async (c) => {
 			driveUrl: resolved.access.storageUri,
 		},
 		workspace: activeWorkspace,
+		retentionDays: plan.limits.retentionDays,
 		entries: (entriesRes.results ?? []).map((r) => formatEntrySummary(r, orgSlug, true)),
 	});
 });
@@ -362,6 +370,12 @@ entryRoutes.get("/api/orgs/:orgRef/search", requireAuth, async (c) => {
 		}
 	}
 
+	const plan = await getOrgPlan(db, c.env, orgId);
+	if (plan.limits.retentionDays !== null) {
+		const cutoffIso = new Date(Date.now() - plan.limits.retentionDays * 86_400_000).toISOString();
+		extraWhere.push("e.created_at >= ?");
+		binds.push(cutoffIso);
+	}
 	if (kind && kind !== "all" && VALID_KINDS.has(kind)) {
 		extraWhere.push("e.kind = ?");
 		binds.push(kind);
@@ -411,6 +425,7 @@ entryRoutes.get("/api/orgs/:orgRef/search", requireAuth, async (c) => {
 	return c.json({
 		query: rawQuery,
 		ftsQuery,
+		retentionDays: plan.limits.retentionDays,
 		hits: (rows.results ?? []).map((r) => {
 			const metadata = parseMetadata(r.metadata_json);
 			const sender = buildSender(r.chat_id, r.app_name, r.device_name, r.author_handle);
@@ -596,6 +611,60 @@ entryRoutes.post("/api/orgs/:orgRef/entries", requireAuth, async (c) => {
 	}
 	if (!bodyText) {
 		return c.json({ error: "body is required" }, 400);
+	}
+
+	const plan = await getOrgPlan(db, c.env, orgId);
+	const bodyBytes = new TextEncoder().encode(bodyText).byteLength;
+	const maxBodyBytes =
+		kind === "snippet" ? plan.limits.maxSnippetBytes : plan.limits.maxMessageBytes;
+	if (bodyBytes > maxBodyBytes) {
+		return c.json(
+			{
+				error: `${kind === "snippet" ? "Snippet" : "Message"} body exceeds max size of ${formatBytes(maxBodyBytes)} on the ${plan.limits.label} plan`,
+				maxBytes: maxBodyBytes,
+			},
+			413,
+		);
+	}
+	if (isHostedMode(c.env)) {
+		const usage = await getOrgUsage(db, orgId);
+		if (plan.limits.maxEntries !== null && usage.entryCount >= plan.limits.maxEntries) {
+			return c.json(
+				{
+					error: `Organization entry limit (${plan.limits.maxEntries.toLocaleString()} entries) reached on the ${plan.limits.label} plan. Upgrade to Pro for unlimited history.`,
+					code: "QUOTA_EXCEEDED",
+				},
+				402,
+			);
+		}
+		if (
+			plan.limits.maxTextBytes !== null &&
+			usage.textBytes + bodyBytes > plan.limits.maxTextBytes
+		) {
+			return c.json(
+				{
+					error: `Organization searchable text limit (${formatBytes(plan.limits.maxTextBytes)}) exceeded on the ${plan.limits.label} plan. Upgrade to Pro for unlimited history.`,
+					code: "QUOTA_EXCEEDED",
+				},
+				402,
+			);
+		}
+	}
+	const quotaGuard = c.get("quotaGuard");
+	if (quotaGuard) {
+		const guard = await quotaGuard({
+			action: "entry.create",
+			orgId,
+			userId: auth.userId,
+			sizeBytes: bodyBytes,
+			env: c.env,
+		});
+		if (!guard.allowed) {
+			return c.json(
+				{ error: guard.error ?? "Quota exceeded", code: guard.code },
+				guard.status ?? 402,
+			);
+		}
 	}
 
 	let workspaceId: string | null = null;
