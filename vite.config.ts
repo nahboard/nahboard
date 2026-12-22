@@ -5,7 +5,6 @@ export default defineConfig({
 	plugins: [cloudflare()],
 	fmt: { useTabs: true },
 	lint: {
-		ignorePatterns: ["app/**", "desktop/**"],
 		options: { typeAware: true, typeCheck: true },
 	},
 });

@@ -9,15 +9,3 @@ data/
 !.env.example
 *.log
 .DS_Store
-ios/build/
-ios/DerivedData/
-ios/*.xcodeproj/xcuserdata/
-ios/*.xcodeproj/project.xcworkspace/xcuserdata/
-app/node_modules/
-app/dist/
-app/.expo/
-app/ios/
-app/android/
-desktop/node_modules/
-desktop/src-tauri/target/
-desktop/src-tauri/gen/

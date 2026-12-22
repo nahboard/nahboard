@@ -3,7 +3,7 @@ import { defineConfig } from "vite-plus";
 
 export default defineConfig({
 	test: {
-		exclude: ["test/node-runtime.test.mjs", "node_modules/**", "dist/**", "app/**", "desktop/**"],
+		exclude: ["test/node-runtime.test.mjs", "node_modules/**", "dist/**"],
 	},
 	plugins: [
 		cloudflareTest({
