@@ -1,12 +1,15 @@
 import { bindings, defineConfig } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
-const configuredD1Id = (globalThis as { process?: { env?: Record<string, string | undefined> } })
-	.process?.env?.D1_DATABASE_ID;
+const procEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process
+	?.env;
+const configuredWorkerName = procEnv?.WORKER_NAME?.trim() || "nahboard";
+const configuredD1Name = procEnv?.D1_DATABASE_NAME?.trim() || "nahboard-db";
+const configuredD1Id = procEnv?.D1_DATABASE_ID?.trim();
 
 export default defineConfig({
 	worker: {
-		name: "nahboard",
+		name: configuredWorkerName,
 		compatibilityDate: "2026-12-08",
 		entrypoint,
 		observability: {
@@ -17,7 +20,7 @@ export default defineConfig({
 		},
 		env: {
 			DB: bindings.d1({
-				name: "nahboard-db",
+				name: configuredD1Name,
 				id: configuredD1Id ?? "00000000-0000-0000-0000-000000000000",
 			}),
 			SIGNUP_CODE: bindings.secret(),
