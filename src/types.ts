@@ -71,6 +71,11 @@ export interface RuntimeEnv {
 	EMAIL_WEBHOOK_SECRET?: string;
 	RESEND_API_KEY?: string;
 	EMAIL_FROM?: string;
+	// Optional Cloudflare Turnstile bot protection for browser auth forms
+	TURNSTILE_SITE_KEY?: string;
+	TURNSTILE_SECRET_KEY?: string;
+	TURNSTILE_HOSTNAMES?: string;
+	TURNSTILE_VERIFY_URL?: string;
 	// Optional Stripe billing configuration
 	STRIPE_SECRET_KEY?: string;
 	STRIPE_WEBHOOK_SECRET?: string;

@@ -1216,25 +1216,68 @@ function showBillingModal() {
 	}
 }
 
+function ensureTurnstileScript(cb) {
+	if (window.turnstile) { cb(); return; }
+	let s = document.getElementById("cf-turnstile-script");
+	if (!s) {
+		s = document.createElement("script");
+		s.id = "cf-turnstile-script";
+		s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+		s.async = true;
+		s.defer = true;
+		document.head.appendChild(s);
+	}
+	const poll = setInterval(() => {
+		if (window.turnstile) { clearInterval(poll); cb(); }
+	}, 100);
+}
+
 function showMagicLinkModal() {
+	const siteKey = (state.authProviders && state.authProviders.turnstileSiteKey) || null;
+	let widgetId = null;
+	let tsToken = "";
 	openModal(
 		'<h3 style="margin-top:0;">Sign in with Email Magic Link</h3>' +
 		'<form id="magicLinkForm" class="stack">' +
 			'<input type="email" name="email" placeholder="you@company.com" required />' +
+			(siteKey ? '<div id="modalTurnstile"></div>' : '') +
 			'<div class="row" style="justify-content:flex-end;">' +
 				'<button type="button" onclick="closeModal()">Cancel</button>' +
 				'<button type="submit" class="primary">Send link</button>' +
 			'</div>' +
 		'</form>'
 	);
+	if (siteKey) {
+		ensureTurnstileScript(() => {
+			const el = document.getElementById("modalTurnstile");
+			if (!el || widgetId !== null) return;
+			widgetId = window.turnstile.render(el, {
+				sitekey: siteKey,
+				action: "magic_link",
+				callback: (t) => { tsToken = t; },
+				"expired-callback": () => { tsToken = ""; },
+				"error-callback": () => { tsToken = ""; },
+			});
+		});
+	}
 	document.getElementById("magicLinkForm").addEventListener("submit", async (e) => {
 		e.preventDefault();
 		const email = String(new FormData(e.target).get("email") || "").trim();
 		try {
-			await api("/api/auth/magic-link", { method: "POST", noAuth: true, body: JSON.stringify({ email }) });
+			await api("/api/auth/magic-link", {
+				method: "POST",
+				noAuth: true,
+				body: JSON.stringify({ email, turnstileToken: tsToken || undefined }),
+			});
 			closeModal();
 			flash("Magic link sent — check your inbox");
-		} catch (err) { flash(err.message, "error"); }
+		} catch (err) {
+			flash(err.message, "error");
+			if (widgetId !== null && window.turnstile) {
+				tsToken = "";
+				window.turnstile.reset(widgetId);
+			}
+		}
 	});
 }
 

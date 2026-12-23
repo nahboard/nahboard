@@ -19,6 +19,8 @@ import {
 	sendMagicLinkEmail,
 } from "../../lib/oauth.ts";
 import { isHostedMode, isHostedSignupsEnabled } from "../../lib/plans.ts";
+import { checkAuthIpRateLimit, getClientIp } from "../../lib/ratelimit.ts";
+import { getTurnstileSiteKey, verifyTurnstileToken } from "../../lib/turnstile.ts";
 
 export const authRoutes = new Hono<AppBindings>();
 
@@ -115,6 +117,7 @@ authRoutes.get("/api/auth/providers", (c) => {
 		hostedMode: hosted,
 		signupsEnabled: !hosted || isHostedSignupsEnabled(c.env),
 		...flags,
+		turnstileSiteKey: getTurnstileSiteKey(c.env),
 		openSignup: !hosted && !signupCodeRequired,
 		signupCodeRequired,
 	});
@@ -141,6 +144,14 @@ interface DeviceCodeBody {
 }
 
 authRoutes.post("/api/auth/device/code", async (c) => {
+	const limit = checkAuthIpRateLimit(c, "device_code", { maxRequests: 15, windowMs: 60_000 });
+	if (!limit.allowed) {
+		c.header("Retry-After", String(limit.retryAfterSec));
+		return c.json(
+			{ error: "Too many login attempts. Please try again shortly.", code: "RATE_LIMITED" },
+			429,
+		);
+	}
 	const body = await c.req.json<DeviceCodeBody>().catch(() => ({}) as DeviceCodeBody);
 	const clientName =
 		(typeof body?.clientName === "string" ? body.clientName.trim().slice(0, 80) : "") ||
@@ -329,26 +340,56 @@ authRoutes.get("/device", async (c) => {
 	if (flags.google) {
 		buttons.push(`<a class="btn" href="/api/auth/google/start${qs}">Continue with Google</a>`);
 	}
+	const turnstileSiteKey = getTurnstileSiteKey(c.env);
 	const magicForm = flags.magicLink
-		? `<form id="mlForm" style="margin-top:12px;">
+		? `${turnstileSiteKey ? '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>' : ""}
+		<form id="mlForm" style="margin-top:12px;">
 			<input type="email" name="email" placeholder="you@company.com" required />
+			${turnstileSiteKey ? '<div id="mlTurnstile" style="margin-bottom:10px;"></div>' : ""}
 			<button class="btn" type="submit">Send Email Magic Link</button>
 		</form>
 		<p class="muted" id="mlStatus"></p>
 		<script>
-		document.getElementById("mlForm").addEventListener("submit", async (e) => {
-			e.preventDefault();
-			const email = new FormData(e.target).get("email");
-			const res = await fetch("/api/auth/magic-link", {
-				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({ email, userCode: ${JSON.stringify(pending ? codeParam : "")} }),
+		(function() {
+			const siteKey = ${JSON.stringify(turnstileSiteKey)};
+			let widgetId = null;
+			let tsToken = "";
+			function mountTurnstile() {
+				if (!siteKey) return;
+				if (!window.turnstile) { setTimeout(mountTurnstile, 150); return; }
+				const el = document.getElementById("mlTurnstile");
+				if (!el || widgetId !== null) return;
+				widgetId = window.turnstile.render(el, {
+					sitekey: siteKey,
+					action: "magic_link",
+					callback: (t) => { tsToken = t; },
+					"expired-callback": () => { tsToken = ""; },
+					"error-callback": () => { tsToken = ""; },
+				});
+			}
+			mountTurnstile();
+			document.getElementById("mlForm").addEventListener("submit", async (e) => {
+				e.preventDefault();
+				const email = new FormData(e.target).get("email");
+				const res = await fetch("/api/auth/magic-link", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						email,
+						userCode: ${JSON.stringify(pending ? codeParam : "")},
+						turnstileToken: tsToken || undefined,
+					}),
+				});
+				const data = await res.json().catch(() => ({}));
+				document.getElementById("mlStatus").textContent = res.ok
+					? "Check your inbox for the sign-in link."
+					: (data.error || "Could not send link.");
+				if (widgetId !== null && window.turnstile) {
+					tsToken = "";
+					window.turnstile.reset(widgetId);
+				}
 			});
-			const data = await res.json().catch(() => ({}));
-			document.getElementById("mlStatus").textContent = res.ok
-				? "Check your inbox for the sign-in link."
-				: (data.error || "Could not send link.");
-		});
+		})();
 		</script>`
 		: "";
 
@@ -391,6 +432,11 @@ authRoutes.post("/device/approve", async (c) => {
 // --- GitHub OAuth ---
 
 authRoutes.get("/api/auth/github/start", async (c) => {
+	const limit = checkAuthIpRateLimit(c, "oauth_github", { maxRequests: 20, windowMs: 60_000 });
+	if (!limit.allowed) {
+		c.header("Retry-After", String(limit.retryAfterSec));
+		return c.json({ error: "Too many sign-in attempts. Please try again shortly." }, 429);
+	}
 	const clientId = (c.env.GITHUB_CLIENT_ID ?? "").trim();
 	if (!clientId || !c.env.GITHUB_CLIENT_SECRET?.trim()) {
 		return c.json({ error: "GitHub OAuth is not configured on this server" }, 501);
@@ -545,6 +591,11 @@ authRoutes.get("/api/auth/github/callback", async (c) => {
 // --- Google OAuth ---
 
 authRoutes.get("/api/auth/google/start", async (c) => {
+	const limit = checkAuthIpRateLimit(c, "oauth_google", { maxRequests: 20, windowMs: 60_000 });
+	if (!limit.allowed) {
+		c.header("Retry-After", String(limit.retryAfterSec));
+		return c.json({ error: "Too many sign-in attempts. Please try again shortly." }, 429);
+	}
 	const clientId = (c.env.GOOGLE_CLIENT_ID ?? "").trim();
 	if (!clientId || !c.env.GOOGLE_CLIENT_SECRET?.trim()) {
 		return c.json({ error: "Google OAuth is not configured on this server" }, 501);
@@ -666,12 +717,33 @@ authRoutes.get("/api/auth/google/callback", async (c) => {
 interface MagicLinkBody {
 	email?: string;
 	userCode?: string;
+	turnstileToken?: string;
+	"cf-turnstile-response"?: string;
 }
 
 authRoutes.post("/api/auth/magic-link", async (c) => {
 	if (c.req.header("Origin") && c.req.header("Origin") !== getBaseUrl(c))
 		return c.json({ error: "Same-origin request required" }, 403);
+	const limit = checkAuthIpRateLimit(c, "magic_link", { maxRequests: 10, windowMs: 60_000 });
+	if (!limit.allowed) {
+		c.header("Retry-After", String(limit.retryAfterSec));
+		return c.json(
+			{ error: "Too many sign-in requests. Please try again later.", code: "RATE_LIMITED" },
+			429,
+		);
+	}
 	const body = await c.req.json<MagicLinkBody>().catch(() => ({}) as MagicLinkBody);
+	const tsCheck = await verifyTurnstileToken(c.env, {
+		token: body?.turnstileToken ?? body?.["cf-turnstile-response"],
+		expectedAction: "magic_link",
+		remoteIp: getClientIp(c),
+	});
+	if (!tsCheck.ok) {
+		return c.json(
+			{ error: "Bot verification failed. Please retry.", code: "TURNSTILE_FAILED" },
+			403,
+		);
+	}
 	const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
 	if (
 		email.length > 254 ||

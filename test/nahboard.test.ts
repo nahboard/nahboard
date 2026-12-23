@@ -15,6 +15,7 @@ import { safeRedirect } from "../src/features/auth/routes.ts";
 import { provisionOAuthUser } from "../src/lib/oauth.ts";
 import { createApp } from "../src/app.ts";
 import { splitSqlStatements } from "../src/lib/db.ts";
+import { resetAuthIpRateLimits } from "../src/lib/ratelimit.ts";
 import { formatNotifierRequest, isSafeNotifierUrl } from "../src/lib/notifiers.ts";
 import {
 	autoMapSlackUsers,
@@ -2079,5 +2080,118 @@ describe("Hosted Cloud mode: quotas, OAuth device flow, Stripe billing, SSRF, ex
 		await send("cancel", now, "customer.subscription.deleted", obj);
 		await send("late", now - 1, type, pro);
 		expect(await tier()).toBe("free");
+	});
+
+	it("enforces Turnstile siteverify (fail closed) on magic-link and per-IP rate limits in hosted mode", async () => {
+		resetAuthIpRateLimits();
+		const tsApp = createApp({
+			db: env.DB,
+			env: {
+				HOSTED_MODE: "true",
+				APP_BASE_URL: "https://cloud.nahboard.test",
+				EMAIL_WEBHOOK_URL: "https://mailer.example.test/send",
+				TURNSTILE_SITE_KEY: "0x4AAAAAAA_test_sitekey",
+				TURNSTILE_SECRET_KEY: "0x4AAAAAAA_test_secret",
+				TURNSTILE_HOSTNAMES: "cloud.nahboard.test",
+				TURNSTILE_VERIFY_URL: "https://turnstile.example.test/siteverify",
+			},
+		});
+
+		const origFetch = globalThis.fetch;
+		let verifyMode: "ok" | "wrong-action" | "wrong-host" | "error" = "ok";
+		globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url =
+				typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("turnstile.example.test")) {
+				if (verifyMode === "error") throw new Error("network down");
+				return new Response(
+					JSON.stringify({
+						success: true,
+						action: verifyMode === "wrong-action" ? "other" : "magic_link",
+						hostname: verifyMode === "wrong-host" ? "evil.example" : "cloud.nahboard.test",
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			if (url.includes("mailer.example.test")) {
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			}
+			return origFetch(input, init);
+		}) as typeof fetch;
+
+		try {
+			const providers = await tsApp.fetch(
+				new Request("https://cloud.nahboard.test/api/auth/providers"),
+			);
+			expect((await providers.json()) as { turnstileSiteKey: string }).toMatchObject({
+				turnstileSiteKey: "0x4AAAAAAA_test_sitekey",
+			});
+
+			const sendMl = (ip: string, body: Record<string, unknown>) =>
+				tsApp.fetch(
+					new Request("https://cloud.nahboard.test/api/auth/magic-link", {
+						method: "POST",
+						headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip },
+						body: JSON.stringify(body),
+					}),
+				);
+
+			// Missing token rejected
+			expect((await sendMl("198.51.100.1", { email: "ts@example.com" })).status).toBe(403);
+			// Wrong action rejected
+			verifyMode = "wrong-action";
+			expect(
+				(await sendMl("198.51.100.1", { email: "ts@example.com", turnstileToken: "tok" })).status,
+			).toBe(403);
+			// Wrong hostname rejected
+			verifyMode = "wrong-host";
+			expect(
+				(await sendMl("198.51.100.1", { email: "ts@example.com", turnstileToken: "tok" })).status,
+			).toBe(403);
+			// Siteverify failure fails closed
+			verifyMode = "error";
+			expect(
+				(await sendMl("198.51.100.1", { email: "ts@example.com", turnstileToken: "tok" })).status,
+			).toBe(403);
+			// Valid token passes
+			verifyMode = "ok";
+			expect(
+				(await sendMl("198.51.100.1", { email: "ts@example.com", turnstileToken: "tok" })).status,
+			).toBe(200);
+
+			// Per-IP rate limit on /api/auth/device/code returns 429 + Retry-After after 15 calls.
+			for (let i = 0; i < 15; i += 1) {
+				const r = await tsApp.fetch(
+					new Request("https://cloud.nahboard.test/api/auth/device/code", {
+						method: "POST",
+						headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.9" },
+						body: JSON.stringify({ clientName: "cli" }),
+					}),
+				);
+				expect(r.status).toBe(201);
+			}
+			const blocked = await tsApp.fetch(
+				new Request("https://cloud.nahboard.test/api/auth/device/code", {
+					method: "POST",
+					headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.9" },
+					body: JSON.stringify({ clientName: "cli" }),
+				}),
+			);
+			expect(blocked.status).toBe(429);
+			expect(Number(blocked.headers.get("Retry-After"))).toBeGreaterThan(0);
+
+			// Self-hosted mode remains ungated even past 15 calls.
+			for (let i = 0; i < 17; i += 1) {
+				const r = await req("/api/auth/device/code", {
+					method: "POST",
+					headers: { "CF-Connecting-IP": "203.0.113.10" },
+					body: { clientName: "self-host" },
+				});
+				expect(r.status).toBe(201);
+			}
+		} finally {
+			globalThis.fetch = origFetch;
+			resetAuthIpRateLimits();
+		}
 	});
 });
