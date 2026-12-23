@@ -372,6 +372,24 @@ export async function approveDeviceCodeForUser(
 	return changed.meta.changes === 1;
 }
 
+function hasCloudflareEmailBinding(env: Partial<RuntimeEnv> | undefined): boolean {
+	return Boolean(
+		env?.EMAIL && typeof env.EMAIL.send === "function" && (env.EMAIL_FROM ?? "").trim(),
+	);
+}
+
+function parseEmailFrom(raw: string): string | { email: string; name: string } {
+	const trimmed = raw.trim();
+	const match = /^(.+?)\s*<([^<>@\s]+@[^<>@\s]+)>$/.exec(trimmed);
+	if (!match) return trimmed;
+	const email = match[2].trim();
+	const name = match[1]
+		.trim()
+		.replace(/^"(.*)"$/, "$1")
+		.trim();
+	return name ? { name, email } : email;
+}
+
 export function getAuthProviderFlags(env: Partial<RuntimeEnv> | undefined) {
 	return {
 		github: Boolean(
@@ -381,7 +399,10 @@ export function getAuthProviderFlags(env: Partial<RuntimeEnv> | undefined) {
 			(env?.GOOGLE_CLIENT_ID ?? "").trim() && (env?.GOOGLE_CLIENT_SECRET ?? "").trim(),
 		),
 		magicLink: Boolean(
-			env?.APP_BASE_URL?.trim() && (env.RESEND_API_KEY?.trim() || env.EMAIL_WEBHOOK_URL?.trim()),
+			env?.APP_BASE_URL?.trim() &&
+			(hasCloudflareEmailBinding(env) ||
+				env.RESEND_API_KEY?.trim() ||
+				env.EMAIL_WEBHOOK_URL?.trim()),
 		),
 		deviceFlow: true,
 	};
@@ -405,8 +426,31 @@ export async function sendMagicLinkEmail(
 	env: Partial<RuntimeEnv>,
 	params: { email: string; verifyUrl: string },
 ): Promise<{ sent: boolean; reason?: string }> {
-	const resendKey = (env.RESEND_API_KEY ?? "").trim();
 	const emailFrom = (env.EMAIL_FROM ?? "").trim() || "Nahboard <login@nahboard.com>";
+	if (env.EMAIL && typeof env.EMAIL.send === "function" && (env.EMAIL_FROM ?? "").trim()) {
+		try {
+			await env.EMAIL.send({
+				from: parseEmailFrom(emailFrom),
+				to: params.email,
+				subject: "Sign in to Nahboard",
+				text: `Click to sign in to Nahboard (expires in 15 minutes):\n\n${params.verifyUrl}\n`,
+				html: `<p>Click below to sign in to <strong>Nahboard</strong> (expires in 15 minutes):</p><p><a href="${params.verifyUrl}">Sign in to Nahboard</a></p>`,
+			});
+			return { sent: true };
+		} catch (err) {
+			const code =
+				err && typeof err === "object" && "code" in err && typeof err.code === "string"
+					? err.code
+					: "SEND_FAILED";
+			logEvent("warn", "auth.magic_link_cf_email_failed", {
+				code,
+				message: err instanceof Error ? err.message : String(err),
+			});
+			return { sent: false, reason: `Cloudflare Email send failed (${code})` };
+		}
+	}
+
+	const resendKey = (env.RESEND_API_KEY ?? "").trim();
 	if (resendKey) {
 		const res = await fetch("https://api.resend.com/emails", {
 			method: "POST",

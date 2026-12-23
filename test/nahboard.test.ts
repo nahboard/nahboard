@@ -2194,4 +2194,130 @@ describe("Hosted Cloud mode: quotas, OAuth device flow, Stripe billing, SSRF, ex
 			resetAuthIpRateLimits();
 		}
 	});
+
+	it("sends hosted magic links via Cloudflare Email Service binding and fails closed on send errors", async () => {
+		resetAuthIpRateLimits();
+		const sentMessages: Array<{
+			to: unknown;
+			from: unknown;
+			subject: string;
+			text?: string;
+			html?: string;
+		}> = [];
+		let failCode: string | null = null;
+
+		const emailBinding = {
+			async send(message: {
+				to: unknown;
+				from: unknown;
+				subject: string;
+				text?: string;
+				html?: string;
+			}) {
+				if (failCode) {
+					const err = new Error("Sender not verified") as Error & { code?: string };
+					err.code = failCode;
+					throw err;
+				}
+				sentMessages.push(message);
+				return { messageId: "msg_test_123" };
+			},
+		};
+
+		const missingFromApp = createApp({
+			db: env.DB,
+			env: {
+				HOSTED_MODE: "true",
+				APP_BASE_URL: "https://cloud.nahboard.test",
+				EMAIL: emailBinding,
+				EMAIL_FROM: "   ",
+			},
+		});
+		const missingFromProviders = (await (
+			await missingFromApp.fetch(new Request("https://cloud.nahboard.test/api/auth/providers"))
+		).json()) as { magicLink: boolean };
+		expect(missingFromProviders.magicLink).toBe(false);
+
+		const cfEmailApp = createApp({
+			db: env.DB,
+			env: {
+				HOSTED_MODE: "true",
+				APP_BASE_URL: "https://cloud.nahboard.test",
+				EMAIL: emailBinding,
+				EMAIL_FROM: "Nahboard <login@nahboard.com>",
+			},
+		});
+		const providers = (await (
+			await cfEmailApp.fetch(new Request("https://cloud.nahboard.test/api/auth/providers"))
+		).json()) as { magicLink: boolean };
+		expect(providers.magicLink).toBe(true);
+
+		const mlRes = await cfEmailApp.fetch(
+			new Request("https://cloud.nahboard.test/api/auth/magic-link", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
+				body: JSON.stringify({ email: "cfmail@example.com" }),
+			}),
+		);
+		expect(mlRes.status).toBe(200);
+		expect(sentMessages).toHaveLength(1);
+		expect(sentMessages[0].from).toEqual({ name: "Nahboard", email: "login@nahboard.com" });
+		expect(sentMessages[0].to).toBe("cfmail@example.com");
+		expect(sentMessages[0].subject).toBe("Sign in to Nahboard");
+		expect(sentMessages[0].text).toContain(
+			"https://cloud.nahboard.test/api/auth/magic-link/verify",
+		);
+		expect(sentMessages[0].html).toContain(
+			"https://cloud.nahboard.test/api/auth/magic-link/verify",
+		);
+
+		const verifyMatch =
+			/https:\/\/cloud\.nahboard\.test\/api\/auth\/magic-link\/verify\?token=[^\s]+/.exec(
+				sentMessages[0].text ?? "",
+			);
+		expect(verifyMatch).not.toBeNull();
+		const magicCookie = mlRes.headers.get("Set-Cookie")?.split(";")[0] ?? "";
+		const verifyRes = await cfEmailApp.fetch(
+			new Request(verifyMatch![0], {
+				headers: { Cookie: magicCookie },
+			}),
+		);
+		expect(verifyRes.status).toBe(302);
+		expect(verifyRes.headers.get("Set-Cookie") ?? "").toContain("__Host-nahboard_session=");
+
+		// Bare EMAIL_FROM passes plain string.
+		const bareApp = createApp({
+			db: env.DB,
+			env: {
+				HOSTED_MODE: "true",
+				APP_BASE_URL: "https://cloud.nahboard.test",
+				EMAIL: emailBinding,
+				EMAIL_FROM: "login@nahboard.com",
+			},
+		});
+		const bareRes = await bareApp.fetch(
+			new Request("https://cloud.nahboard.test/api/auth/magic-link", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.43" },
+				body: JSON.stringify({ email: "cfbare@example.com" }),
+			}),
+		);
+		expect(bareRes.status).toBe(200);
+		expect(sentMessages[1].from).toBe("login@nahboard.com");
+
+		// Failures fail closed with HTTP 501 and no magic cookie.
+		failCode = "E_SENDER_NOT_VERIFIED";
+		const failRes = await cfEmailApp.fetch(
+			new Request("https://cloud.nahboard.test/api/auth/magic-link", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.44" },
+				body: JSON.stringify({ email: "cffail@example.com" }),
+			}),
+		);
+		expect(failRes.status).toBe(501);
+		expect(failRes.headers.get("Set-Cookie")).toBeNull();
+		expect((await failRes.json()) as { error: string }).toMatchObject({
+			error: "Cloudflare Email send failed (E_SENDER_NOT_VERIFIED)",
+		});
+	});
 });

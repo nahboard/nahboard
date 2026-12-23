@@ -20,12 +20,12 @@ For Workers, set `HOSTED_MODE=true` in the build environment and supply provider
 
 ## OAuth & Magic-Link Auth
 
-| Provider       | Env Variables                                                                                            | Callback URL                                 |
-| :------------- | :------------------------------------------------------------------------------------------------------- | :------------------------------------------- |
-| **GitHub**     | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`                                                               | `${APP_BASE_URL}/api/auth/github/callback`   |
-| **Google**     | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`                                                               | `${APP_BASE_URL}/api/auth/google/callback`   |
-| **Magic Link** | `RESEND_API_KEY`, `EMAIL_FROM` _(or `EMAIL_WEBHOOK_URL` + optional `EMAIL_WEBHOOK_SECRET`)_              | `${APP_BASE_URL}/api/auth/magic-link/verify` |
-| **Turnstile**  | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`, `TURNSTILE_HOSTNAMES` _(optional bot check on magic-link)_ | Server-side Siteverify                       |
+| Provider       | Env Variables                                                                                                                                                          | Callback URL                                 |
+| :------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------- |
+| **GitHub**     | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`                                                                                                                             | `${APP_BASE_URL}/api/auth/github/callback`   |
+| **Google**     | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`                                                                                                                             | `${APP_BASE_URL}/api/auth/google/callback`   |
+| **Magic Link** | `CF_EMAIL_SENDING=true` + `EMAIL_FROM` _(Cloudflare Email Service `send_email` binding)_, `RESEND_API_KEY`, or `EMAIL_WEBHOOK_URL` (+ optional `EMAIL_WEBHOOK_SECRET`) | `${APP_BASE_URL}/api/auth/magic-link/verify` |
+| **Turnstile**  | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`, `TURNSTILE_HOSTNAMES` _(optional bot check on magic-link)_                                                               | Server-side Siteverify                       |
 
 The RFC 8628 CLI device authorization flow (`nahboard login`) uses `/api/auth/device/code`, `/api/auth/device/approve`, `/api/auth/device/token`, and the browser verification page at `/device`. Hosted login requires HTTPS outside localhost. Wait at least five seconds between pending device polls. Match the user code before approving. Open magic links in the browser that requested them.
 

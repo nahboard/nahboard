@@ -28,6 +28,25 @@ export interface R2BucketLike {
 	delete(key: string): Promise<unknown>;
 }
 
+export interface SendEmailAddress {
+	email: string;
+	name: string;
+}
+
+export interface SendEmailMessage {
+	to: string | SendEmailAddress | (string | SendEmailAddress)[];
+	from: string | SendEmailAddress;
+	subject: string;
+	html?: string;
+	text?: string;
+	replyTo?: string | SendEmailAddress;
+	headers?: Record<string, string>;
+}
+
+export interface SendEmailBindingLike {
+	send(message: SendEmailMessage): Promise<{ messageId?: string } | void>;
+}
+
 export interface RuntimeEnv {
 	DB: DbClient;
 	SIGNUP_CODE?: string;
@@ -67,6 +86,7 @@ export interface RuntimeEnv {
 	GOOGLE_CLIENT_SECRET?: string;
 	GOOGLE_OAUTH_BASE_URL?: string;
 	GOOGLE_API_BASE_URL?: string;
+	EMAIL?: SendEmailBindingLike;
 	EMAIL_WEBHOOK_URL?: string;
 	EMAIL_WEBHOOK_SECRET?: string;
 	RESEND_API_KEY?: string;

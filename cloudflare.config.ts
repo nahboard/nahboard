@@ -12,6 +12,7 @@ const configuredDomains = (procEnv?.WORKER_DOMAINS ?? "")
 	.map((d) => d.trim())
 	.filter(Boolean);
 const hostedMode = procEnv?.HOSTED_MODE?.trim().toLowerCase() === "true";
+const cfEmailSending = procEnv?.CF_EMAIL_SENDING?.trim().toLowerCase() === "true";
 
 export default defineConfig({
 	worker: {
@@ -49,6 +50,7 @@ export default defineConfig({
 			APNS_KEY_ID: bindings.secret(),
 			APNS_TEAM_ID: bindings.secret(),
 			...(configuredR2Bucket ? { BLOBS: bindings.r2({ name: configuredR2Bucket }) } : {}),
+			...(hostedMode && cfEmailSending ? { EMAIL: bindings.sendEmail() } : {}),
 			...(hostedMode
 				? {
 						HOSTED_MODE: bindings.text("true"),
