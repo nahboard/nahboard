@@ -16,7 +16,7 @@ By default, Nahboard runs in ungated MIT self-hosted mode (`HOSTED_MODE` unset o
 
 ---
 
-For Workers, set `HOSTED_MODE=true` in the build environment and supply provider secrets separately. Hosted notifiers require public HTTPS targets and reject redirects. Self-hosted deployments may use private endpoints.
+For Workers, set `HOSTED_MODE=true` in the build environment and supply provider secrets separately. Set `WORKER_DOMAINS` (comma-separated, e.g. `app.example.com`) to bind custom domains during `cf deploy`. Hosted notifiers require public HTTPS targets and reject redirects. Self-hosted deployments may use private endpoints.
 
 ## OAuth & Magic-Link Auth
 

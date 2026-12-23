@@ -7,6 +7,10 @@ const configuredWorkerName = procEnv?.WORKER_NAME?.trim() || "nahboard";
 const configuredD1Name = procEnv?.D1_DATABASE_NAME?.trim() || "nahboard-db";
 const configuredD1Id = procEnv?.D1_DATABASE_ID?.trim();
 const configuredR2Bucket = procEnv?.R2_BUCKET_NAME?.trim();
+const configuredDomains = (procEnv?.WORKER_DOMAINS ?? "")
+	.split(",")
+	.map((d) => d.trim())
+	.filter(Boolean);
 const hostedMode = procEnv?.HOSTED_MODE?.trim().toLowerCase() === "true";
 
 export default defineConfig({
@@ -14,6 +18,7 @@ export default defineConfig({
 		name: configuredWorkerName,
 		compatibilityDate: "2026-12-08",
 		entrypoint,
+		...(configuredDomains.length > 0 ? { domains: configuredDomains } : {}),
 		observability: {
 			enabled: true,
 			traces: {
